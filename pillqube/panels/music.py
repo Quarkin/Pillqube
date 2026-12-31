@@ -1,116 +1,76 @@
-"""Music panel: MPRIS playback, Cairo seek wave, art badge, volume, and live pill info."""
+"""Quick Controls panel: audio, brightness, radios, tiles, and detail pages for Pillqube."""
 
 from __future__ import annotations
 
-from collections import deque
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum
 import logging
-import math
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import threading
 import time
 from typing import Any, Callable, Optional
-from urllib.parse import urlparse
-from urllib.request import url2pathname
 
 import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
+from gi.repository import Gdk, GLib, Gtk, Pango
 
-import cairo
-
-from pillqube.app import LiveInfo
 from pillqube.core import config as config_mod
-from pillqube.core import kept
 from pillqube.core.config import Rgba
-from pillqube.core.constants import CONFIG_DIR, CONFIG_FILE, PanelId
+from pillqube.core.constants import PanelId
 from pillqube.panels.base import BasePanel, run_background
 
 logger = logging.getLogger(__name__)
 
-# Layout & animation constants
-ART_PX = 88.0
-ART_PAD_PX = 8.0
-ART_CANVAS_PX = int(ART_PX + 2 * ART_PAD_PX)
-ART_RADIUS = 16.0
-ART_DECODE_PX = 192
-MAX_ART_BYTES = 10 * 1024 * 1024  # 10 MiB safety cap
+# Timing & layout constants
+TILES_PER_PAGE = 6
+SEND_EVERY_MS = 33
+POLL_INTERVAL_S = 2.0
+SETTLE_DELAY_S = 0.35
+BT_SLOW_SECONDS = 8.0
+CMD_TIMEOUT_S = 3.0
+SCAN_TIMEOUT_S = 8.0
 
-FRAME_MS = 33
-PRESS_MS = 260
-WAVE_PERIOD_MS = 1400
-WAVE_LEN = 17.0
-WAVE_AMP = 3.2
+ON_ICON = Rgba(0x10, 0x10, 0x12, 0xFF)
+DANGER = Rgba(0xFF, 0x45, 0x3A, 0xFF)
+CHARGING_DARK = Rgba(0x34, 0xC7, 0x59, 0xFF)
+CHARGING_LIGHT = Rgba(0x24, 0x8A, 0x3D, 0xFF)
 
-CONTROLS_W = 156
-CONTROLS_H = 62
-CONTROLS_CY = 32.0
-BUTTON_R = 22.0
-PREV_FROM_RIGHT = 128.0
-PLAY_FROM_RIGHT = 74.0
-NEXT_FROM_RIGHT = 22.0
-PLAY_R = 23.0
-PLAY_LIGHT_R = PLAY_R + 5.0
+# Regex safety guards for subprocess arguments and output parsing
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|[\x01\x02\r]")
+_MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
+_SAFE_IFACE_RE = re.compile(r"^[A-Za-z0-9._\-]+$")
+_SAFE_OUTPUT_RE = re.compile(r"^[A-Za-z0-9._\-]+$")
+_SAFE_SINK_ID_RE = re.compile(r"^\d+$")
+_SAFE_DEVICE_RE = re.compile(r"^[A-Za-z0-9._:\-]+$")
 
-EQ_REST = 0.55
-GLOW_ALPHA = 0x48
-PAUSED_SHADE = 0x5C
-ON_ACCENT = Rgba(0x10, 0x10, 0x12, 0xFF)
-WHITE = Rgba(0xFF, 0xFF, 0xFF, 0xFF)
-PLAYER_DOTS_MAX = 6
-DOT_STEP = 10.0
+_DEFAULT_NIGHT_TEMP_K = 4200
+_X11_BRIGHTNESS_MIN = 0.20  # Keep software dimming above pitch-black
 
-VOLUME_WHEEL_STEP = 0.02
-LYRICS_CACHE_MAX = 20
-MIN_LYRIC_DELAY_MS = 150
-NO_LYRICS_TEXT = "No lyrics for this track"
-
-POLL_ACTIVE_S = 1.5
-POLL_OPEN_S = 1.0
-POLL_IDLE_S = 3.0
-CMD_TIMEOUT_S = 2.0
-
-_FIELD_SEP = "\x1f"
-_SAFE_PLAYER_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
-_KNOWN_APPS: tuple[tuple[str, str], ...] = (
-    ("spotify", "Spotify"),
-    ("chrome", "Chrome"),
-    ("chromium", "Chromium"),
-    ("brave", "Brave"),
-    ("vivaldi", "Vivaldi"),
-    ("opera", "Opera"),
-    ("firefox", "Firefox"),
-    ("rhythmbox", "Rhythmbox"),
-    ("celluloid", "Celluloid"),
-    ("vlc", "VLC"),
-    ("mpv", "mpv"),
-    ("elisa", "Elisa"),
-    ("strawberry", "Strawberry"),
-    ("clementine", "Clementine"),
-    ("lollypop", "Lollypop"),
-    ("audacious", "Audacious"),
-    ("youtube", "YouTube"),
+# GSettings schema/key candidates for Linux Mint Cinnamon (with GNOME fallbacks)
+_MAGNIFIER_KEYS: tuple[tuple[str, str], ...] = (
+    ("org.cinnamon.desktop.a11y.applications", "screen-magnifier-enabled"),
+    ("org.gnome.desktop.a11y.applications", "screen-magnifier-enabled"),
 )
-_LAUNCHER_DESKTOP_IDS: tuple[str, ...] = (
-    "spotify.desktop",
-    "com.spotify.Client.desktop",
-    "org.gnome.Rhythmbox3.desktop",
-    "vlc.desktop",
-    "io.github.celluloid_player.Celluloid.desktop",
-    "mpv.desktop",
-    "org.kde.elisa.desktop",
-    "org.strawberrymusicplayer.strawberry.desktop",
-    "firefox.desktop",
-    "chromium.desktop",
-    "google-chrome.desktop",
-    "brave-browser.desktop",
+_STICKY_KEYS: tuple[tuple[str, str], ...] = (
+    ("org.cinnamon.desktop.a11y.keyboard", "stickykeys-enable"),
+    ("org.gnome.desktop.a11y.keyboard", "stickykeys-enable"),
+)
+_SLOW_KEYS: tuple[tuple[str, str], ...] = (
+    ("org.cinnamon.desktop.a11y.keyboard", "slowkeys-enable"),
+    ("org.gnome.desktop.a11y.keyboard", "slowkeys-enable"),
+)
+_BOUNCE_KEYS: tuple[tuple[str, str], ...] = (
+    ("org.cinnamon.desktop.a11y.keyboard", "bouncekeys-enable"),
+    ("org.gnome.desktop.a11y.keyboard", "bouncekeys-enable"),
+)
+_NIGHT_LIGHT_KEYS: tuple[tuple[str, str], ...] = (
+    ("org.gnome.settings-daemon.plugins.color", "night-light-enabled"),
 )
 
 
@@ -122,369 +82,464 @@ def _clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
 
 
-class MusicAction(str, Enum):
-    PLAY_PAUSE = "play_pause"
-    NEXT = "next"
-    PREV = "prev"
-    SEEK = "seek"
+# --- Domain types ---
+
+
+class SliderKind(str, Enum):
+    VOLUME = "volume"
+    BRIGHTNESS = "brightness"
+    APP = "app"
+
+
+@dataclass(frozen=True)
+class SliderRef:
+    kind: SliderKind
+    app_index: int = -1
+
+
+class TileId(str, Enum):
+    WIFI = "wifi"
+    BLUETOOTH = "bluetooth"
+    AIRPLANE = "airplane"
+    ACCESSIBILITY = "accessibility"
+    ENERGY_SAVER = "energy_saver"
+    LIVE_CAPTIONS = "live_captions"
+    NIGHT_LIGHT = "night_light"
+    HOTSPOT = "hotspot"
+    NEARBY = "nearby"
+    CAST = "cast"
+    PROJECT = "project"
+    MIC = "mic"
+
+
+class DetailKind(str, Enum):
+    WIFI = "wifi"
+    BLUETOOTH = "bluetooth"
+    ACCESSIBILITY = "accessibility"
+    PROJECT = "project"
+    CAST = "cast"
+
+
+class TileState(str, Enum):
+    ON = "on"
+    OFF = "off"
+    MISSING = "missing"
+
+
+class TileKind(str, Enum):
     SWITCH = "switch"
+    SPLIT = "split"
+    OPEN = "open"
+
+
+class AccessItem(str, Enum):
+    MAGNIFIER = "magnifier"
+    SCREEN_READER = "screen_reader"
+    STICKY_KEYS = "sticky_keys"
+    SLOW_KEYS = "slow_keys"
+    BOUNCE_KEYS = "bounce_keys"
+
+
+class ProjectMode(str, Enum):
+    PC_ONLY = "pc_only"
+    DUPLICATE = "duplicate"
+    EXTEND = "extend"
+    SECOND_ONLY = "second_only"
+
+    @property
+    def label(self) -> str:
+        return {
+            ProjectMode.PC_ONLY: "PC screen only",
+            ProjectMode.DUPLICATE: "Duplicate",
+            ProjectMode.EXTEND: "Extend",
+            ProjectMode.SECOND_ONLY: "Second screen only",
+        }[self]
 
 
 @dataclass(frozen=True)
-class LyricLine:
-    at_ms: int
-    text: str
+class OutputDevice:
+    id: str
+    name: str
+    default: bool = False
 
 
 @dataclass(frozen=True)
-class MediaSnapshot:
-    player_name: str = ""
-    app_id: str = ""
-    title: str = ""
-    artist: str = ""
-    album: str = ""
-    playing: bool = False
-    position_ms: int = 0
-    duration_ms: int = 0
-    updated_at_ms: int = 0
-    rate: float = 1.0
-    art_url: str = ""
-    art_path: str = ""
-    no_seek: bool = False
-    player_index: int = 0
-    players: int = 0
-
-
-@dataclass(frozen=True)
-class AppVolume:
-    sink_input_id: str
-    key: str
+class AppAudio:
+    key: str  # numeric sink-input id
+    name: str
     level: float
     muted: bool
 
 
 @dataclass(frozen=True)
-class _LastPlayed:
-    title: str
-    artist: str
-    pixbuf: Optional[GdkPixbuf.Pixbuf]
+class BrightnessScreen:
+    id: str
+    label: str
+    backend: str  # "backlight" or "xrandr"
+    level: float
+
+
+@dataclass(frozen=True)
+class WifiNet:
+    ssid: str
+    bars: int
+    secure: bool
+    connected: bool
+    iface: str = ""
+
+
+@dataclass(frozen=True)
+class BtDevice:
+    address: str
+    name: str
+    connected: bool
+    audio: bool
+    battery: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class AccessState:
+    magnifier: Optional[bool] = None
+    screen_reader: Optional[bool] = None
+    sticky_keys: Optional[bool] = None
+    slow_keys: Optional[bool] = None
+    bounce_keys: Optional[bool] = None
+
+
+@dataclass(frozen=True)
+class TileSpec:
+    id: TileId
+    icon_name: str
+    label: str
+    state: TileState
+    kind: TileKind
+    suffix: Optional[str] = None
+
+
+@dataclass
+class ControlsState:
+    gen: int = 0
+    volume: Optional[tuple[float, bool]] = None
+    mic_muted: Optional[bool] = None
+    outputs: list[OutputDevice] = field(default_factory=list)
+    apps: list[AppAudio] = field(default_factory=list)
+    brightness: Optional[float] = None
+    screen_label: Optional[str] = None
+    screen_index: int = 0
+    screens: list[BrightnessScreen] = field(default_factory=list)
+    battery: Optional[tuple[int, bool]] = None  # (percent, charging)
+    wifi: Optional[bool] = None
+    wifi_name: Optional[str] = None
+    wifi_iface: Optional[str] = None
+    networks: list[WifiNet] = field(default_factory=list)
+    bluetooth: Optional[bool] = None
+    bt_connected: Optional[tuple[str, Optional[int]]] = None  # (name, battery%)
+    bt_devices: list[BtDevice] = field(default_factory=list)
+    airplane: Optional[bool] = None
+    energy_saver: Optional[bool] = None
+    night_light: Optional[bool] = None
+    hotspot: Optional[bool] = None
+    nearby: Optional[bool] = None
+    live_captions: Optional[bool] = None
+    access: AccessState = field(default_factory=AccessState)
+    project: Optional[ProjectMode] = None
+    display_outputs: list[str] = field(default_factory=list)
+    list_ready: bool = False
+    list_slow: bool = False
+    error: Optional[str] = None
 
 
 # --- Pure helpers ---
 
 
-def fmt_time(ms: int) -> str:
-    total_s = max(0, int(ms) // 1000)
-    hours, rem = divmod(total_s, 3600)
-    minutes, seconds = divmod(rem, 60)
-    if hours > 0:
-        return f"{hours}:{minutes:02d}:{seconds:02d}"
-    return f"{minutes}:{seconds:02d}"
+def should_send(last_ms: Optional[int], now_ms: int, done: bool) -> bool:
+    """Throttle slider writes to ~30 Hz while dragging; always send on release."""
+    return done or last_ms is None or (now_ms - last_ms) >= SEND_EVERY_MS
 
 
-def left_ms(duration_ms: int, shown_ms: int) -> int:
-    return max(0, (int(duration_ms) // 1000) - (int(shown_ms) // 1000)) * 1000
-
-
-def app_name(app_id: str) -> str:
-    if not app_id:
-        return ""
-    lower = app_id.lower()
-    for token, label in _KNOWN_APPS:
-        if token in lower:
-            return label
-    base = app_id.split(".instance", 1)[0].rsplit(".", 1)[-1]
-    base = base.strip()
-    return (base[0].upper() + base[1:].lower()) if base else ""
-
-
-def valid_player_name(name: str) -> bool:
-    return bool(name) and bool(_SAFE_PLAYER_RE.fullmatch(name)) and not name.startswith("-")
-
-
-def ink_on(colour: Rgba) -> Rgba:
-    lum = 0.299 * colour.r + 0.587 * colour.g + 0.114 * colour.b
-    return ON_ACCENT if lum >= 140.0 else WHITE
-
-
-def wave_phase(now_ms: int) -> float:
-    return ((now_ms % WAVE_PERIOD_MS) / float(WAVE_PERIOD_MS)) * math.tau
-
-
-def press_glow(age_ms: int) -> Optional[float]:
-    if age_ms < 0 or age_ms >= PRESS_MS:
-        return None
-    return 1.0 - (age_ms / float(PRESS_MS))
-
-
-def eq_bars(phase: Optional[float]) -> tuple[float, float, float]:
-    if phase is None:
-        return (EQ_REST, EQ_REST, EQ_REST)
-    return (
-        0.25 + 0.75 * (0.5 + 0.5 * math.sin(phase * 1.0 + 0.0)),
-        0.25 + 0.75 * (0.5 + 0.5 * math.sin(phase * 2.0 + 1.9)),
-        0.25 + 0.75 * (0.5 + 0.5 * math.sin(phase * 3.0 + 4.1)),
-    )
-
-
-def step_volume(current: float, steps: float) -> float:
-    return _clamp(current + steps * VOLUME_WHEEL_STEP, 0.0, 1.0)
-
-
-def estimate_position(snap: MediaSnapshot, now_ms: int) -> int:
-    pos = snap.position_ms
-    if snap.playing and snap.updated_at_ms > 0:
-        elapsed = max(0, now_ms - snap.updated_at_ms)
-        pos += int(elapsed * max(0.0, snap.rate))
-    if snap.duration_ms > 0:
-        pos = min(pos, snap.duration_ms)
-    return max(0, pos)
-
-
-def steady_position(last_ms: Optional[int], fresh_ms: int, playing: bool) -> int:
-    """Prevent tiny backward jumps caused by polling jitter while playing."""
-    if playing and last_ms is not None and 0 < (last_ms - fresh_ms) < 800:
-        return last_ms
-    return max(0, fresh_ms)
-
-
-def current_line(lines: list[LyricLine], pos_ms: int) -> Optional[int]:
-    idx: Optional[int] = None
-    for i, line in enumerate(lines):
-        if line.at_ms <= pos_ms:
-            idx = i
-        else:
-            break
-    return idx
-
-
-def live_lyric(
-    lines: list[LyricLine],
-    pos_ms: int,
-) -> tuple[Optional[str], Optional[int]]:
-    if not lines:
-        return (None, None)
-    idx = current_line(lines, pos_ms)
-    if idx is not None:
-        text = lines[idx].text.strip() or None
-        search_from = idx + 1
-    else:
-        text = None
-        search_from = 0
-
-    next_ms: Optional[int] = None
-    for line in lines[search_from:]:
-        if line.at_ms > pos_ms:
-            next_ms = max(MIN_LYRIC_DELAY_MS, line.at_ms - pos_ms)
-            break
-    return (text, next_ms)
-
-
-def _local_art_path(art_url: str) -> Optional[str]:
-    if not art_url:
-        return None
-    parsed = urlparse(art_url)
-    if parsed.scheme != "file":
-        return None
-    if parsed.netloc not in ("", "localhost"):
-        return None
-    raw_path = url2pathname(parsed.path)
-    if not raw_path or "\x00" in raw_path:
-        return None
-    return raw_path
-
-
-def _read_local_art_bytes(art_path: str) -> Optional[bytes]:
-    try:
-        st = os.stat(art_path)
-        if not os.path.isfile(art_path) or st.st_size <= 0 or st.st_size > MAX_ART_BYTES:
-            return None
-        return Path(art_path).read_bytes()
-    except OSError:
-        return None
-
-
-def _decode_art_pixbuf(
-    raw_bytes: bytes,
-    target_px: int = ART_DECODE_PX,
-) -> tuple[Optional[GdkPixbuf.Pixbuf], Optional[Rgba]]:
-    loader = GdkPixbuf.PixbufLoader()
-    try:
-        loader.write(raw_bytes)
-        loader.close()
-        pixbuf = loader.get_pixbuf()
-    except GLib.Error as exc:
-        logger.debug("album art decode failed: %s", exc)
-        try:
-            loader.close()
-        except GLib.Error:
-            pass
-        return (None, None)
-
-    if pixbuf is None:
-        return (None, None)
-    w, h = pixbuf.get_width(), pixbuf.get_height()
-    if w <= 0 or h <= 0:
-        return (None, None)
-
-    side = min(w, h)
-    ox = (w - side) // 2
-    oy = (h - side) // 2
-    cropped = pixbuf.new_subpixbuf(ox, oy, side, side)
-    scaled = cropped.scale_simple(target_px, target_px, GdkPixbuf.InterpType.BILINEAR)
-    if scaled is None:
-        return (None, None)
-    return (scaled, _extract_accent(scaled))
-
-
-def _extract_accent(pixbuf: GdkPixbuf.Pixbuf) -> Optional[Rgba]:
-    tiny = pixbuf.scale_simple(24, 24, GdkPixbuf.InterpType.BILINEAR)
-    if tiny is None:
-        return None
-    pixels = tiny.get_pixels()
-    stride = tiny.get_rowstride()
-    n_ch = tiny.get_n_channels()
-    w, h = tiny.get_width(), tiny.get_height()
-
-    r_sum = g_sum = b_sum = w_sum = 0.0
-    for y in range(h):
-        row = y * stride
-        for x in range(w):
-            i = row + x * n_ch
-            if n_ch >= 4 and pixels[i + 3] < 128:
-                continue
-            r, g, b = pixels[i], pixels[i + 1], pixels[i + 2]
-            hi = max(r, g, b)
-            lo = min(r, g, b)
-            if hi < 40 or lo > 225:
-                continue
-            sat = (hi - lo) / float(hi)
-            if sat < 0.18:
-                continue
-            weight = sat * sat
-            r_sum += r * weight
-            g_sum += g * weight
-            b_sum += b * weight
-            w_sum += weight
-
-    if w_sum <= 0.0:
-        return None
-    return Rgba(
-        max(0, min(255, round(r_sum / w_sum))),
-        max(0, min(255, round(g_sum / w_sum))),
-        max(0, min(255, round(b_sum / w_sum))),
-        255,
-    )
-
-
-def _rounded_rect(
-    cr: cairo.Context,
-    x: float,
-    y: float,
-    w: float,
-    h: float,
-    radius: float,
-) -> None:
-    if w <= 0 or h <= 0:
-        return
-    r = max(0.0, min(radius, w / 2.0, h / 2.0))
-    cr.new_sub_path()
-    cr.arc(x + w - r, y + r, r, -math.pi / 2.0, 0.0)
-    cr.arc(x + w - r, y + h - r, r, 0.0, math.pi / 2.0)
-    cr.arc(x + r, y + h - r, r, math.pi / 2.0, math.pi)
-    cr.arc(x + r, y + r, r, math.pi, 1.5 * math.pi)
-    cr.close_path()
-
-
-def _set_rgba(cr: cairo.Context, colour: Rgba, alpha_override: Optional[float] = None) -> None:
-    alpha = (colour.a / 255.0) if alpha_override is None else alpha_override
-    cr.set_source_rgba(colour.r / 255.0, colour.g / 255.0, colour.b / 255.0, alpha)
-
-
-def _save_config_bool(section: str, key: str, value: bool) -> bool:
-    """Safely update a boolean TOML key while preserving existing comments."""
-    try:
-        text = CONFIG_FILE.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        text = ""
-    except OSError as exc:
-        logger.debug("could not read config for %s.%s: %s", section, key, exc)
-        return False
-
-    has_bom = text.startswith("\ufeff")
-    body = text[1:] if has_bom else text
-    newline = "\r\n" if "\r\n" in body else "\n"
-    bool_toml = "true" if value else "false"
-    lines = body.splitlines(keepends=True)
-
-    header_re = re.compile(r"^\s*\[([^\[\]]+)\]\s*(?:#.*)?$")
-    array_header_re = re.compile(r"^\s*\[\[([^\[\]]+)\]\]\s*(?:#.*)?$")
-    key_re = re.compile(rf"^(\s*{re.escape(key)}\s*=\s*)([^#\r\n]*)(#.*)?$")
-
-    out: list[str] = []
-    current_section = ""
-    found_section = False
-    replaced = False
-
-    for raw_line in lines:
-        ending = (
-            "\r\n"
-            if raw_line.endswith("\r\n")
-            else ("\n" if raw_line.endswith("\n") else "")
+def merged(
+    incoming: ControlsState,
+    dragging: Optional[tuple[SliderRef, float]],
+) -> ControlsState:
+    """Overlay the actively dragged slider value onto incoming polled state."""
+    if dragging is None:
+        return incoming
+    ref, val = dragging
+    if ref.kind is SliderKind.VOLUME and incoming.volume is not None:
+        incoming.volume = (val, incoming.volume[1] and val <= 0.0)
+    elif ref.kind is SliderKind.BRIGHTNESS and incoming.brightness is not None:
+        incoming.brightness = val
+    elif ref.kind is SliderKind.APP and 0 <= ref.app_index < len(incoming.apps):
+        app = incoming.apps[ref.app_index]
+        incoming.apps[ref.app_index] = replace(
+            app,
+            level=val,
+            muted=(app.muted and val <= 0.0),
         )
-        line = raw_line[: len(raw_line) - len(ending)]
-
-        hdr = header_re.match(line)
-        arr_hdr = array_header_re.match(line)
-        if hdr or arr_hdr:
-            if current_section == section and not replaced:
-                out.append(f"{key} = {bool_toml}{ending or newline}")
-                replaced = True
-            current_section = (hdr.group(1) if hdr else arr_hdr.group(1)).strip()
-            if hdr and current_section == section:
-                found_section = True
-            out.append(raw_line)
-            continue
-
-        if current_section == section and not replaced:
-            km = key_re.match(line)
-            if km:
-                comment = f" {km.group(3)}" if km.group(3) else ""
-                out.append(f"{km.group(1)}{bool_toml}{comment}{ending}")
-                replaced = True
-                continue
-
-        out.append(raw_line)
-
-    if current_section == section and not replaced:
-        if out and not out[-1].endswith(("\n", "\r\n")):
-            out[-1] += newline
-        out.append(f"{key} = {bool_toml}{newline}")
-        replaced = True
-    elif not found_section and not replaced:
-        if out and not out[-1].endswith(("\n", "\r\n")):
-            out[-1] += newline
-        if out and out[-1].strip() != "":
-            out.append(newline)
-        out.append(f"[{section}]{newline}{key} = {bool_toml}{newline}")
-
-    updated = ("\ufeff" if has_bom else "") + "".join(out)
-    try:
-        config_mod.parse(updated)
-    except config_mod.ConfigError as exc:
-        logger.debug("refusing invalid config write for %s.%s: %s", section, key, exc)
-        return False
-
-    try:
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        kept.write_plain(CONFIG_FILE, updated.encode("utf-8"))
-        return True
-    except OSError as exc:
-        logger.debug("could not write config for %s.%s: %s", section, key, exc)
-        return False
+    return incoming
 
 
-# --- Subprocess helpers (playerctl, pactl, gdbus) ---
+def _bool_state(value: Optional[bool]) -> TileState:
+    if value is True:
+        return TileState.ON
+    if value is False:
+        return TileState.OFF
+    return TileState.MISSING
+
+
+def volume_icon_name(level: float, muted: bool) -> str:
+    if muted or level <= 0.0:
+        return "audio-volume-muted-symbolic"
+    if level < 0.34:
+        return "audio-volume-low-symbolic"
+    if level < 0.67:
+        return "audio-volume-medium-symbolic"
+    return "audio-volume-high-symbolic"
+
+
+def battery_icon_name(pct: int, charging: bool) -> str:
+    suffix = "-charging-symbolic" if charging else "-symbolic"
+    if pct >= 95:
+        return f"battery-full{suffix}"
+    if pct >= 60:
+        return f"battery-good{suffix}"
+    if pct >= 30:
+        return f"battery-low{suffix}"
+    if pct >= 10:
+        return f"battery-caution{suffix}"
+    return f"battery-empty{suffix}"
+
+
+def battery_colour(charging: bool, theme: config_mod.Theme) -> Rgba:
+    if not charging:
+        return theme.text
+    lum = 0.299 * theme.text.r + 0.587 * theme.text.g + 0.114 * theme.text.b
+    return CHARGING_LIGHT if lum < 128.0 else CHARGING_DARK
+
+
+def wifi_icon_name(bars: int, secure: bool) -> str:
+    clamped = max(0, min(4, int(bars)))
+    if clamped == 0:
+        return "network-wireless-signal-none-symbolic"
+    if clamped == 1:
+        return "network-wireless-signal-weak-symbolic"
+    if clamped == 2:
+        return "network-wireless-signal-ok-symbolic"
+    if clamped == 3:
+        return "network-wireless-signal-good-symbolic"
+    return "network-wireless-signal-excellent-symbolic"
+
+
+def _bt_tile_label(
+    enabled: Optional[bool],
+    connected: Optional[tuple[str, Optional[int]]],
+) -> tuple[str, Optional[str]]:
+    if enabled is True and connected is not None:
+        name, pct = connected
+        if name:
+            return (name, f" {pct}%" if pct is not None else None)
+    return ("Bluetooth", None)
+
+
+def build_tiles(st: ControlsState) -> list[TileSpec]:
+    """Build quick control tiles and place available controls before missing ones."""
+    wifi_label = st.wifi_name if (st.wifi is True and st.wifi_name) else "Wi-Fi"
+    bt_label, bt_suffix = _bt_tile_label(st.bluetooth, st.bt_connected)
+    mic_state = _bool_state(None if st.mic_muted is None else (not st.mic_muted))
+    mic_icon = (
+        "microphone-sensitivity-muted-symbolic"
+        if st.mic_muted is True
+        else "audio-input-microphone-symbolic"
+    )
+    has_access = any(
+        val is not None
+        for val in (
+            st.access.magnifier,
+            st.access.screen_reader,
+            st.access.sticky_keys,
+            st.access.slow_keys,
+            st.access.bounce_keys,
+        )
+    )
+    has_project = len(st.display_outputs) >= 2
+
+    all_tiles = [
+        TileSpec(
+            TileId.WIFI,
+            "network-wireless-symbolic",
+            wifi_label,
+            _bool_state(st.wifi),
+            TileKind.SPLIT,
+        ),
+        TileSpec(
+            TileId.BLUETOOTH,
+            "bluetooth-active-symbolic",
+            bt_label,
+            _bool_state(st.bluetooth),
+            TileKind.SPLIT,
+            suffix=bt_suffix,
+        ),
+        TileSpec(
+            TileId.AIRPLANE,
+            "airplane-mode-symbolic",
+            "Airplane mode",
+            _bool_state(st.airplane),
+            TileKind.SWITCH,
+        ),
+        TileSpec(
+            TileId.ACCESSIBILITY,
+            "preferences-desktop-accessibility-symbolic",
+            "Accessibility",
+            TileState.OFF if has_access else TileState.MISSING,
+            TileKind.OPEN,
+        ),
+        TileSpec(
+            TileId.ENERGY_SAVER,
+            "power-profile-power-saver-symbolic",
+            "Energy saver",
+            _bool_state(st.energy_saver),
+            TileKind.SWITCH,
+        ),
+        TileSpec(
+            TileId.NIGHT_LIGHT,
+            "night-light-symbolic",
+            "Night light",
+            _bool_state(st.night_light),
+            TileKind.SWITCH,
+        ),
+        TileSpec(
+            TileId.MIC,
+            mic_icon,
+            "Microphone",
+            mic_state,
+            TileKind.SWITCH,
+        ),
+        TileSpec(
+            TileId.PROJECT,
+            "video-display-symbolic",
+            "Project",
+            TileState.OFF if has_project else TileState.MISSING,
+            TileKind.OPEN,
+        ),
+        TileSpec(
+            TileId.HOTSPOT,
+            "network-wireless-hotspot-symbolic",
+            "Hotspot",
+            _bool_state(st.hotspot),
+            TileKind.SWITCH,
+        ),
+        TileSpec(
+            TileId.LIVE_CAPTIONS,
+            "media-view-subtitles-symbolic",
+            "Live captions",
+            _bool_state(st.live_captions),
+            TileKind.SWITCH,
+        ),
+        TileSpec(
+            TileId.NEARBY,
+            "emblem-shared-symbolic",
+            "Nearby sharing",
+            _bool_state(st.nearby),
+            TileKind.SWITCH,
+        ),
+        TileSpec(
+            TileId.CAST,
+            "video-x-generic-symbolic",
+            "Cast",
+            TileState.MISSING,
+            TileKind.OPEN,
+        ),
+    ]
+    # Stable sort keeps original order while moving missing controls to page 2.
+    all_tiles.sort(key=lambda t: t.state is TileState.MISSING)
+    return all_tiles
+
+
+def detail_kind_of(tile_id: TileId) -> Optional[DetailKind]:
+    return {
+        TileId.WIFI: DetailKind.WIFI,
+        TileId.BLUETOOTH: DetailKind.BLUETOOTH,
+        TileId.ACCESSIBILITY: DetailKind.ACCESSIBILITY,
+        TileId.PROJECT: DetailKind.PROJECT,
+        TileId.CAST: DetailKind.CAST,
+    }.get(tile_id)
+
+
+def _detail_title(kind: DetailKind) -> str:
+    return {
+        DetailKind.WIFI: "Wi-Fi",
+        DetailKind.BLUETOOTH: "Bluetooth",
+        DetailKind.ACCESSIBILITY: "Accessibility",
+        DetailKind.PROJECT: "Project",
+        DetailKind.CAST: "Cast",
+    }[kind]
+
+
+def _detail_settings_link(kind: DetailKind) -> tuple[str, str]:
+    return {
+        DetailKind.WIFI: ("More Wi-Fi settings", "network"),
+        DetailKind.BLUETOOTH: ("More Bluetooth settings", "bluetooth"),
+        DetailKind.ACCESSIBILITY: ("More accessibility settings", "accessibility"),
+        DetailKind.PROJECT: ("More display settings", "display"),
+        DetailKind.CAST: ("More display settings", "display"),
+    }[kind]
+
+
+def _detail_empty_text(kind: DetailKind, st: ControlsState) -> str:
+    if kind is DetailKind.BLUETOOTH and not st.list_ready and st.list_slow:
+        return "Bluetooth devices are taking a while to appear. Check Bluetooth settings if it stays empty."
+    if not st.list_ready and kind in (DetailKind.WIFI, DetailKind.BLUETOOTH):
+        return "Looking…"
+    if kind is DetailKind.WIFI:
+        return "Wi-Fi is off" if st.wifi is False else "No networks found"
+    if kind is DetailKind.BLUETOOTH:
+        return "Bluetooth is off" if st.bluetooth is False else "No paired devices"
+    if kind is DetailKind.CAST:
+        return "Wireless casting is not available here"
+    return "Not available"
+
+
+def _split_nmcli_terse(line: str) -> list[str]:
+    """Split a colon-delimited ``nmcli -t`` line while respecting backslash escapes."""
+    fields: list[str] = []
+    buf: list[str] = []
+    escaped = False
+    for ch in line:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == ":":
+            fields.append("".join(buf))
+            buf.clear()
+        else:
+            buf.append(ch)
+    fields.append("".join(buf))
+    return fields
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text)
+
+
+def _format_percent(level: float) -> str:
+    return f"{round(_clamp(level, 0.0, 1.0) * 100)}%"
+
+
+def _percent_to_bars(signal_pct: int) -> int:
+    if signal_pct >= 80:
+        return 4
+    if signal_pct >= 60:
+        return 3
+    if signal_pct >= 40:
+        return 2
+    if signal_pct >= 20:
+        return 1
+    return 0
+
+
+# --- Subprocess & system probe helpers ---
 
 
 def _cmd_env() -> dict[str, str]:
@@ -493,432 +548,978 @@ def _cmd_env() -> dict[str, str]:
     return env
 
 
-def _run_cmd(args: list[str], timeout: float = CMD_TIMEOUT_S) -> Optional[str]:
+def _run_cmd(
+    args: list[str],
+    timeout: float = CMD_TIMEOUT_S,
+) -> tuple[bool, str]:
     try:
         proc = subprocess.run(
             args,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             env=_cmd_env(),
             check=False,
         )
     except (FileNotFoundError, subprocess.SubprocessError, OSError):
-        return None
-    if proc.returncode != 0:
-        return None
-    return proc.stdout
+        return (False, "")
+    return (proc.returncode == 0, proc.stdout)
 
 
-def _query_media(
-    preferred: str,
-    cycle_index: int,
-) -> Optional[MediaSnapshot]:
-    listing = _run_cmd(["playerctl", "-l"])
-    if not listing:
-        return None
-
-    active_players: list[tuple[str, str]] = []
-    for raw_name in listing.splitlines():
-        name = raw_name.strip()
-        if not valid_player_name(name):
-            continue
-        status = (_run_cmd(["playerctl", "-p", name, "status"]) or "").strip().lower()
-        if status in ("playing", "paused"):
-            active_players.append((name, status))
-
-    if not active_players:
-        return None
-
-    selected_idx = 0
-    pref_clean = preferred.strip().lower()
-    if pref_clean:
-        match = next(
-            (i for i, (n, _s) in enumerate(active_players) if pref_clean in n.lower()),
-            None,
-        )
-        if match is not None:
-            selected_idx = match
-        else:
-            selected_idx = cycle_index % len(active_players)
-    elif len(active_players) == 1:
-        selected_idx = 0
+def _open_system_settings(page: str = "") -> None:
+    """Open Linux Mint Cinnamon Settings, falling back to other desktop settings apps."""
+    if shutil.which("cinnamon-settings"):
+        cmd = ["cinnamon-settings"]
+        if page:
+            cmd.append(page)
+    elif shutil.which("gnome-control-center"):
+        gnome_map = {
+            "network": "wifi",
+            "bluetooth": "bluetooth",
+            "accessibility": "universal-access",
+            "display": "display",
+            "sound": "sound",
+            "power": "power",
+        }
+        cmd = ["gnome-control-center"]
+        if page in gnome_map:
+            cmd.append(gnome_map[page])
+    elif shutil.which("xfce4-settings-manager"):
+        cmd = ["xfce4-settings-manager"]
     else:
-        playing_indices = [i for i, (_n, s) in enumerate(active_players) if s == "playing"]
-        if playing_indices:
-            selected_idx = playing_indices[cycle_index % len(playing_indices)]
-        else:
-            selected_idx = cycle_index % len(active_players)
-
-    player_name, status = active_players[selected_idx]
-    fmt = _FIELD_SEP.join(
-        ("{{title}}", "{{artist}}", "{{album}}", "{{mpris:length}}", "{{mpris:artUrl}}")
-    )
-    meta_raw = _run_cmd(["playerctl", "-p", player_name, "metadata", "--format", fmt])
-    if meta_raw is None:
-        return None
-
-    parts = meta_raw.rstrip("\r\n").split(_FIELD_SEP)
-    while len(parts) < 5:
-        parts.append("")
-    title = parts[0].replace("\n", " ").strip()
-    artist = parts[1].replace("\n", " ").strip()
-    album = parts[2].replace("\n", " ").strip()
+        return
 
     try:
-        duration_ms = max(0, int(float(parts[3].strip())) // 1000) if parts[3].strip() else 0
-    except ValueError:
-        duration_ms = 0
-
-    art_url = parts[4].strip()
-    art_path = _local_art_path(art_url) or ""
-
-    pos_raw = _run_cmd(["playerctl", "-p", player_name, "position"])
-    if pos_raw is not None and pos_raw.strip():
-        try:
-            position_ms = max(0, int(float(pos_raw.strip()) * 1000.0))
-            no_seek = duration_ms <= 0
-        except ValueError:
-            position_ms = 0
-            no_seek = True
-    else:
-        position_ms = 0
-        no_seek = True
-
-    if duration_ms > 0:
-        position_ms = min(position_ms, duration_ms)
-
-    return MediaSnapshot(
-        player_name=player_name,
-        app_id=player_name,
-        title=title,
-        artist=artist,
-        album=album,
-        playing=(status == "playing"),
-        position_ms=position_ms,
-        duration_ms=duration_ms,
-        updated_at_ms=_now_ms(),
-        rate=1.0,
-        art_url=art_url,
-        art_path=art_path,
-        no_seek=no_seek,
-        player_index=selected_idx,
-        players=len(active_players),
-    )
+        subprocess.Popen(
+            cmd,
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError as exc:
+        logger.debug("could not open system settings: %s", exc)
 
 
-def _send_player_action(player_name: str, action: MusicAction, seek_frac: float = 0.0, duration_ms: int = 0) -> None:
-    if not valid_player_name(player_name):
+# --- Audio (pactl) ---
+
+
+def _probe_audio() -> tuple[
+    Optional[tuple[float, bool]],
+    Optional[bool],
+    list[OutputDevice],
+    list[AppAudio],
+]:
+    if not shutil.which("pactl"):
+        return (None, None, [], [])
+
+    volume: Optional[tuple[float, bool]] = None
+    ok_v, vol_out = _run_cmd(["pactl", "get-sink-volume", "@DEFAULT_SINK@"])
+    ok_m, mute_out = _run_cmd(["pactl", "get-sink-mute", "@DEFAULT_SINK@"])
+    if ok_v:
+        match = re.search(r"(\d+)%", vol_out)
+        if match:
+            level = _clamp(int(match.group(1)) / 100.0, 0.0, 1.0)
+            muted = ok_m and ("yes" in mute_out.lower())
+            volume = (level, muted)
+
+    mic_muted: Optional[bool] = None
+    ok_ds, def_src = _run_cmd(["pactl", "get-default-source"])
+    src_name = def_src.strip() if ok_ds else ""
+    if src_name and not src_name.endswith(".monitor"):
+        ok_sm, sm_out = _run_cmd(["pactl", "get-source-mute", "@DEFAULT_SOURCE@"])
+        if ok_sm:
+            mic_muted = "yes" in sm_out.lower()
+
+    outputs: list[OutputDevice] = []
+    ok_def_sink, def_sink_raw = _run_cmd(["pactl", "get-default-sink"])
+    default_sink = def_sink_raw.strip() if ok_def_sink else ""
+    ok_sinks, sinks_raw = _run_cmd(["pactl", "list", "sinks"])
+    if ok_sinks:
+        cur_name = ""
+        cur_desc = ""
+
+        def _flush_sink() -> None:
+            if cur_name:
+                outputs.append(
+                    OutputDevice(
+                        id=cur_name,
+                        name=cur_desc or cur_name,
+                        default=(cur_name == default_sink),
+                    )
+                )
+
+        for raw_line in sinks_raw.splitlines():
+            stripped = raw_line.strip()
+            if stripped.startswith("Sink #"):
+                _flush_sink()
+                cur_name = ""
+                cur_desc = ""
+            elif stripped.startswith("Name:"):
+                cur_name = stripped.split(":", 1)[1].strip()
+            elif stripped.startswith("Description:"):
+                cur_desc = stripped.split(":", 1)[1].strip()
+        _flush_sink()
+
+    apps: list[AppAudio] = []
+    ok_apps, apps_raw = _run_cmd(["pactl", "list", "sink-inputs"])
+    if ok_apps:
+        cur_id = ""
+        cur_name = ""
+        cur_bin = ""
+        cur_level: Optional[float] = None
+        cur_muted = False
+
+        def _flush_app() -> None:
+            if cur_id and cur_level is not None:
+                label = cur_name or cur_bin or f"App #{cur_id}"
+                apps.append(AppAudio(cur_id, label, cur_level, cur_muted))
+
+        for raw_line in apps_raw.splitlines():
+            stripped = raw_line.strip()
+            m_id = re.match(r"^Sink Input #(\d+)$", stripped)
+            if m_id:
+                _flush_app()
+                cur_id = m_id.group(1)
+                cur_name = ""
+                cur_bin = ""
+                cur_level = None
+                cur_muted = False
+            elif not cur_id:
+                continue
+            elif stripped.startswith("Mute:"):
+                cur_muted = "yes" in stripped.lower()
+            elif stripped.startswith("Volume:"):
+                m_pct = re.search(r"(\d+)%", stripped)
+                if m_pct:
+                    cur_level = _clamp(int(m_pct.group(1)) / 100.0, 0.0, 1.0)
+            elif stripped.startswith("application.name ="):
+                cur_name = stripped.split("=", 1)[1].strip().strip('"')
+            elif stripped.startswith("application.process.binary ="):
+                cur_bin = stripped.split("=", 1)[1].strip().strip('"')
+        _flush_app()
+
+    return (volume, mic_muted, outputs, apps)
+
+
+def _set_volume(level: float) -> None:
+    if not shutil.which("pactl"):
         return
-    if action is MusicAction.PLAY_PAUSE:
-        _run_cmd(["playerctl", "-p", player_name, "play-pause"])
-    elif action is MusicAction.NEXT:
-        _run_cmd(["playerctl", "-p", player_name, "next"])
-    elif action is MusicAction.PREV:
-        _run_cmd(["playerctl", "-p", player_name, "previous"])
-    elif action is MusicAction.SEEK and duration_ms > 0:
-        target_s = (_clamp(seek_frac, 0.0, 1.0) * duration_ms) / 1000.0
-        _run_cmd(["playerctl", "-p", player_name, "position", f"{target_s:.2f}"])
-
-
-def _raise_player(player_name: str) -> None:
-    if not valid_player_name(player_name):
-        return
-    _run_cmd(
-        [
-            "gdbus",
-            "call",
-            "--session",
-            "--dest",
-            f"org.mpris.MediaPlayer2.{player_name}",
-            "--object-path",
-            "/org/mpris/MediaPlayer2",
-            "--method",
-            "org.mpris.MediaPlayer2.Raise",
-        ]
-    )
-
-
-def _read_master_volume() -> Optional[tuple[float, bool]]:
-    vol_out = _run_cmd(["pactl", "get-sink-volume", "@DEFAULT_SINK@"])
-    mute_out = _run_cmd(["pactl", "get-sink-mute", "@DEFAULT_SINK@"])
-    if vol_out is None:
-        return None
-    match = re.search(r"(\d+)%", vol_out)
-    if not match:
-        return None
-    level = _clamp(int(match.group(1)) / 100.0, 0.0, 1.0)
-    muted = bool(mute_out and "yes" in mute_out.lower())
-    return (level, muted)
-
-
-def _list_sink_inputs() -> list[AppVolume]:
-    out = _run_cmd(["pactl", "list", "sink-inputs"])
-    if not out:
-        return []
-    inputs: list[AppVolume] = []
-    cur_id: Optional[str] = None
-    cur_name = ""
-    cur_bin = ""
-    cur_vol: Optional[float] = None
-    cur_mute = False
-
-    def _flush() -> None:
-        if cur_id is not None and cur_vol is not None:
-            key = (cur_bin or cur_name).lower()
-            if key:
-                inputs.append(AppVolume(cur_id, key, cur_vol, cur_mute))
-
-    for line in out.splitlines():
-        stripped = line.strip()
-        m_id = re.match(r"^Sink Input #(\d+)$", stripped)
-        if m_id:
-            _flush()
-            cur_id = m_id.group(1)
-            cur_name = ""
-            cur_bin = ""
-            cur_vol = None
-            cur_mute = False
-            continue
-        if cur_id is None:
-            continue
-        if stripped.startswith("Mute:"):
-            cur_mute = "yes" in stripped.lower()
-        elif stripped.startswith("Volume:"):
-            m_pct = re.search(r"(\d+)%", stripped)
-            if m_pct:
-                cur_vol = _clamp(int(m_pct.group(1)) / 100.0, 0.0, 1.0)
-        elif stripped.startswith("application.name ="):
-            cur_name = stripped.split("=", 1)[1].strip().strip('"')
-        elif stripped.startswith("application.process.binary ="):
-            cur_bin = stripped.split("=", 1)[1].strip().strip('"')
-    _flush()
-    return inputs
-
-
-def _find_player_volume(player_name: str) -> tuple[Optional[tuple[float, bool]], Optional[str]]:
-    if player_name:
-        needle = player_name.split(".instance", 1)[0].lower()
-        for app in _list_sink_inputs():
-            if needle and (needle in app.key or app.key in needle):
-                return ((app.level, app.muted), app.sink_input_id)
-    return (_read_master_volume(), None)
-
-
-def _apply_pactl_volume(level: float, sink_input_id: Optional[str]) -> None:
     pct = max(0, min(100, round(_clamp(level, 0.0, 1.0) * 100)))
-    if sink_input_id is not None:
+    _run_cmd(["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{pct}%"])
+    if pct > 0:
+        _run_cmd(["pactl", "set-sink-mute", "@DEFAULT_SINK@", "0"])
+
+
+def _set_speaker_mute(muted: bool) -> None:
+    if shutil.which("pactl"):
+        _run_cmd(["pactl", "set-sink-mute", "@DEFAULT_SINK@", "1" if muted else "0"])
+
+
+def _set_mic_mute(muted: bool) -> None:
+    if shutil.which("pactl"):
+        _run_cmd(["pactl", "set-source-mute", "@DEFAULT_SOURCE@", "1" if muted else "0"])
+
+
+def _set_output_device(sink_name: str) -> None:
+    if (
+        shutil.which("pactl")
+        and _SAFE_DEVICE_RE.fullmatch(sink_name)
+        and not sink_name.startswith("-")
+    ):
+        _run_cmd(["pactl", "set-default-sink", sink_name])
+
+
+def _set_app_volume(sink_input_id: str, level: float) -> None:
+    if shutil.which("pactl") and _SAFE_SINK_ID_RE.fullmatch(sink_input_id):
+        pct = max(0, min(100, round(_clamp(level, 0.0, 1.0) * 100)))
         _run_cmd(["pactl", "set-sink-input-volume", sink_input_id, f"{pct}%"])
         if pct > 0:
             _run_cmd(["pactl", "set-sink-input-mute", sink_input_id, "0"])
-    else:
-        _run_cmd(["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{pct}%"])
-        if pct > 0:
-            _run_cmd(["pactl", "set-sink-mute", "@DEFAULT_SINK@", "0"])
 
 
-def _apply_pactl_mute(muted: bool, sink_input_id: Optional[str]) -> None:
-    flag = "1" if muted else "0"
-    if sink_input_id is not None:
-        _run_cmd(["pactl", "set-sink-input-mute", sink_input_id, flag])
-    else:
-        _run_cmd(["pactl", "set-sink-mute", "@DEFAULT_SINK@", flag])
+def _set_app_mute(sink_input_id: str, muted: bool) -> None:
+    if shutil.which("pactl") and _SAFE_SINK_ID_RE.fullmatch(sink_input_id):
+        _run_cmd(["pactl", "set-sink-input-mute", sink_input_id, "1" if muted else "0"])
 
 
-def _find_installed_players(preferred: str) -> list[Gio.DesktopAppInfo]:
-    candidates: list[str] = []
-    pref = preferred.strip()
-    if pref:
-        if pref.endswith(".desktop"):
-            candidates.append(pref)
-        else:
-            candidates.append(f"{pref.lower()}.desktop")
-    candidates.extend(_LAUNCHER_DESKTOP_IDS)
+# --- Battery (/sys/class/power_supply) ---
 
-    found: list[Gio.DesktopAppInfo] = []
-    seen_ids: set[str] = set()
-    for desktop_id in candidates:
-        if desktop_id in seen_ids:
-            continue
+
+def _probe_battery() -> Optional[tuple[int, bool]]:
+    base = Path("/sys/class/power_supply")
+    if not base.is_dir():
+        return None
+    try:
+        entries = sorted(p for p in base.iterdir() if p.name.startswith("BAT"))
+    except OSError:
+        return None
+    for bat in entries:
         try:
-            info = Gio.DesktopAppInfo.new(desktop_id)
-        except (TypeError, GLib.Error):
+            cap_text = (bat / "capacity").read_text(encoding="ascii").strip()
+            pct = max(0, min(100, int(cap_text)))
+            status_text = (bat / "status").read_text(encoding="ascii").strip().lower()
+            charging = status_text == "charging"
+            return (pct, charging)
+        except (OSError, ValueError):
             continue
-        if info is None:
+    return None
+
+
+# --- Brightness & Display layout (brightnessctl + xrandr) ---
+
+
+def _probe_backlight_screens() -> list[BrightnessScreen]:
+    screens: list[BrightnessScreen] = []
+    if not shutil.which("brightnessctl"):
+        return screens
+    base = Path("/sys/class/backlight")
+    if not base.is_dir():
+        return screens
+    try:
+        devices = sorted(p for p in base.iterdir() if p.is_dir())
+    except OSError:
+        return screens
+    for dev in devices:
+        try:
+            cur = float((dev / "brightness").read_text(encoding="ascii").strip())
+            max_b = float((dev / "max_brightness").read_text(encoding="ascii").strip())
+            if max_b <= 0:
+                continue
+            level = _clamp(cur / max_b, 0.0, 1.0)
+            label = "Built-in screen" if not screens else f"Backlight {len(screens) + 1}"
+            screens.append(BrightnessScreen(dev.name, label, "backlight", level))
+        except (OSError, ValueError):
             continue
-        seen_ids.add(desktop_id)
-        found.append(info)
-        if len(found) >= 6:
+    return screens
+
+
+def _probe_xrandr_displays() -> tuple[list[str], list[BrightnessScreen], Optional[ProjectMode]]:
+    if not shutil.which("xrandr"):
+        return ([], [], None)
+    ok, out = _run_cmd(["xrandr", "--verbose"])
+    if not ok:
+        return ([], [], None)
+
+    connected: list[str] = []
+    active: list[tuple[str, str]] = []  # (name, position "+x+y")
+    xrandr_screens: list[BrightnessScreen] = []
+    cur_name: Optional[str] = None
+    cur_connected = False
+    cur_pos = ""
+    cur_bright = 1.0
+
+    def _flush() -> None:
+        if cur_name and cur_connected:
+            connected.append(cur_name)
+            if cur_pos:
+                active.append((cur_name, cur_pos))
+            label = f"Screen {len(xrandr_screens) + 1}"
+            xrandr_screens.append(
+                BrightnessScreen(cur_name, label, "xrandr", _clamp(cur_bright, 0.0, 1.0))
+            )
+
+    for line in out.splitlines():
+        if line and not line[0].isspace():
+            _flush()
+            parts = line.split()
+            cur_name = parts[0] if parts and _SAFE_OUTPUT_RE.fullmatch(parts[0]) else None
+            cur_connected = len(parts) >= 2 and parts[1] == "connected"
+            cur_pos = ""
+            cur_bright = 1.0
+            if cur_connected:
+                m_geom = re.search(r"\b\d+x\d+\+(\d+\+\d+)\b", line)
+                if m_geom:
+                    cur_pos = m_geom.group(1)
+        elif cur_name and cur_connected:
+            m_b = re.match(r"^\s+Brightness:\s*([0-9.]+)", line)
+            if m_b:
+                try:
+                    cur_bright = float(m_b.group(1))
+                except ValueError:
+                    pass
+    _flush()
+
+    mode: Optional[ProjectMode] = None
+    if len(connected) >= 2:
+        if len(active) == 1:
+            mode = ProjectMode.PC_ONLY if active[0][0] == connected[0] else ProjectMode.SECOND_ONLY
+        elif len(active) >= 2:
+            positions = {pos for _, pos in active}
+            mode = ProjectMode.DUPLICATE if len(positions) == 1 else ProjectMode.EXTEND
+
+    return (connected, xrandr_screens, mode)
+
+
+def _set_brightness(screen: BrightnessScreen, level: float) -> None:
+    clamped = _clamp(level, 0.0, 1.0)
+    if screen.backend == "backlight":
+        if shutil.which("brightnessctl") and _SAFE_DEVICE_RE.fullmatch(screen.id):
+            pct = max(1, min(100, round(clamped * 100)))
+            _run_cmd(["brightnessctl", "-q", "-d", screen.id, "set", f"{pct}%"])
+    elif screen.backend == "xrandr":
+        if shutil.which("xrandr") and _SAFE_OUTPUT_RE.fullmatch(screen.id):
+            safe_val = max(_X11_BRIGHTNESS_MIN, clamped)
+            _run_cmd(["xrandr", "--output", screen.id, "--brightness", f"{safe_val:.2f}"])
+
+
+def _apply_project_mode(mode: ProjectMode, outputs: list[str]) -> None:
+    if not shutil.which("xrandr") or len(outputs) < 2:
+        return
+    primary, secondary = outputs[0], outputs[1]
+    if not (_SAFE_OUTPUT_RE.fullmatch(primary) and _SAFE_OUTPUT_RE.fullmatch(secondary)):
+        return
+    if mode is ProjectMode.PC_ONLY:
+        _run_cmd(["xrandr", "--output", primary, "--auto", "--output", secondary, "--off"])
+    elif mode is ProjectMode.SECOND_ONLY:
+        _run_cmd(["xrandr", "--output", primary, "--off", "--output", secondary, "--auto"])
+    elif mode is ProjectMode.DUPLICATE:
+        _run_cmd(["xrandr", "--output", primary, "--auto", "--output", secondary, "--auto", "--same-as", primary])
+    elif mode is ProjectMode.EXTEND:
+        _run_cmd(["xrandr", "--output", primary, "--auto", "--output", secondary, "--auto", "--right-of", primary])
+
+
+# --- Wi-Fi & Airplane (nmcli) ---
+
+
+def _probe_wifi(scan_list: bool, rescan: bool) -> tuple[
+    Optional[bool],
+    Optional[str],
+    Optional[str],
+    list[WifiNet],
+]:
+    if not shutil.which("nmcli"):
+        return (None, None, None, [])
+
+    ok_dev, dev_out = _run_cmd(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device"])
+    if not ok_dev:
+        return (None, None, None, [])
+
+    wifi_iface: Optional[str] = None
+    active_conn: Optional[str] = None
+    for line in dev_out.splitlines():
+        cols = _split_nmcli_terse(line)
+        if len(cols) >= 4 and cols[1] == "wifi":
+            wifi_iface = cols[0]
+            if cols[2] == "connected" and cols[3]:
+                active_conn = cols[3]
             break
-    return found
+
+    if wifi_iface is None:
+        return (None, None, None, [])
+
+    ok_radio, radio_out = _run_cmd(["nmcli", "radio", "wifi"])
+    wifi_on: Optional[bool] = None
+    if ok_radio:
+        val = radio_out.strip().lower()
+        if val == "enabled":
+            wifi_on = True
+        elif val == "disabled":
+            wifi_on = False
+
+    networks: list[WifiNet] = []
+    if scan_list and wifi_on is True:
+        cmd = [
+            "nmcli",
+            "-t",
+            "-f",
+            "IN-USE,SSID,SIGNAL,SECURITY",
+            "device",
+            "wifi",
+            "list",
+            "--rescan",
+            "yes" if rescan else "no",
+        ]
+        ok_list, list_out = _run_cmd(cmd, timeout=SCAN_TIMEOUT_S)
+        if ok_list:
+            best_by_ssid: dict[str, WifiNet] = {}
+            for raw in list_out.splitlines():
+                cols = _split_nmcli_terse(raw)
+                if len(cols) < 4:
+                    continue
+                connected = cols[0].strip() == "*"
+                ssid = cols[1]
+                if not ssid:
+                    continue
+                try:
+                    sig = int(cols[2].strip())
+                except ValueError:
+                    sig = 0
+                secure = bool(cols[3].strip() and cols[3].strip() != "--")
+                cand = WifiNet(
+                    ssid=ssid,
+                    bars=_percent_to_bars(sig),
+                    secure=secure,
+                    connected=connected,
+                    iface=wifi_iface,
+                )
+                prev = best_by_ssid.get(ssid)
+                if prev is None or (cand.connected and not prev.connected) or (
+                    cand.connected == prev.connected and cand.bars > prev.bars
+                ):
+                    best_by_ssid[ssid] = cand
+            networks = sorted(
+                best_by_ssid.values(),
+                key=lambda n: (not n.connected, -n.bars, n.ssid.lower()),
+            )
+            for net in networks:
+                if net.connected:
+                    active_conn = net.ssid
+                    break
+
+    return (wifi_on, active_conn if wifi_on else None, wifi_iface, networks)
 
 
-# --- Music Panel ---
+def _set_wifi(enabled: bool) -> None:
+    if shutil.which("nmcli"):
+        _run_cmd(["nmcli", "radio", "wifi", "on" if enabled else "off"])
 
 
-class MusicPanel(BasePanel):
-    """GTK 3 music tab with MPRIS control, Cairo seek wave, art badge, and volume."""
+def _set_airplane(enabled: bool) -> None:
+    if shutil.which("nmcli"):
+        _run_cmd(["nmcli", "radio", "all", "off" if enabled else "on"])
+    if shutil.which("rfkill"):
+        _run_cmd(["rfkill", "block" if enabled else "unblock", "all"])
 
-    panel_id = PanelId.MUSIC
+
+def _connect_wifi(ssid: str) -> Optional[str]:
+    if not shutil.which("nmcli") or not ssid:
+        return "Wi-Fi tool unavailable."
+    ok, _ = _run_cmd(["nmcli", "connection", "up", "id", "--", ssid], timeout=SCAN_TIMEOUT_S)
+    if ok:
+        return None
+    ok2, _ = _run_cmd(["nmcli", "device", "wifi", "connect", "--", ssid], timeout=SCAN_TIMEOUT_S)
+    if ok2:
+        return None
+    return "Could not connect. Try More Wi-Fi settings."
+
+
+def _disconnect_wifi(iface: str) -> None:
+    if shutil.which("nmcli") and iface and _SAFE_IFACE_RE.fullmatch(iface):
+        _run_cmd(["nmcli", "device", "disconnect", iface])
+
+
+# --- Bluetooth (bluetoothctl) ---
+
+
+def _bt_is_audio(info_text: str) -> bool:
+    lower = info_text.lower()
+    if any(tok in lower for tok in ("icon: audio", "headset", "headphone", "speaker")):
+        return True
+    return any(uuid in lower for uuid in ("0000110b", "0000111e", "00001108"))
+
+
+def _probe_bluetooth(
+    scan_devices: bool,
+) -> tuple[Optional[bool], Optional[tuple[str, Optional[int]]], list[BtDevice]]:
+    if not shutil.which("bluetoothctl"):
+        return (None, None, [])
+
+    ok_show, show_raw = _run_cmd(["bluetoothctl", "show"])
+    if not ok_show:
+        return (None, None, [])
+    show = _strip_ansi(show_raw)
+    if "No default controller" in show:
+        return (None, None, [])
+
+    bt_on: Optional[bool] = None
+    m_pow = re.search(r"Powered:\s*(yes|no)", show, re.IGNORECASE)
+    if m_pow:
+        bt_on = m_pow.group(1).lower() == "yes"
+
+    connected_summary: Optional[tuple[str, Optional[int]]] = None
+    devices: list[BtDevice] = []
+    if bt_on is True:
+        ok_dev, dev_raw = _run_cmd(["bluetoothctl", "devices", "Paired"])
+        if not ok_dev:
+            ok_dev, dev_raw = _run_cmd(["bluetoothctl", "paired-devices"])
+        if ok_dev:
+            for line in _strip_ansi(dev_raw).splitlines():
+                m_dev = re.match(r"^Device\s+([0-9A-Fa-f:]{17})\s+(.*)$", line.strip())
+                if not m_dev:
+                    continue
+                addr, fallback_name = m_dev.group(1), m_dev.group(2).strip()
+                if not _MAC_RE.fullmatch(addr):
+                    continue
+                # Always inspect devices when listing, or stop once a connected audio summary is found
+                if not scan_devices and connected_summary is not None:
+                    break
+                ok_info, info_raw = _run_cmd(["bluetoothctl", "info", addr])
+                info = _strip_ansi(info_raw) if ok_info else ""
+                m_name = re.search(r"^\s*Name:\s*(.+)$", info, re.MULTILINE)
+                name = m_name.group(1).strip() if m_name else fallback_name
+                connected = bool(re.search(r"^\s*Connected:\s*yes\b", info, re.MULTILINE))
+                m_bat = re.search(r"Battery Percentage:.*\((\d+)\)", info)
+                bat_pct = max(0, min(100, int(m_bat.group(1)))) if m_bat else None
+                if connected and connected_summary is None:
+                    connected_summary = (name, bat_pct)
+                if scan_devices:
+                    devices.append(
+                        BtDevice(
+                            address=addr,
+                            name=name,
+                            connected=connected,
+                            audio=_bt_is_audio(info),
+                            battery=bat_pct,
+                        )
+                    )
+            if scan_devices:
+                devices.sort(key=lambda d: (not d.connected, not d.audio, d.name.lower()))
+
+    return (bt_on, connected_summary, devices)
+
+
+def _set_bluetooth(enabled: bool) -> None:
+    if enabled and shutil.which("rfkill"):
+        _run_cmd(["rfkill", "unblock", "bluetooth"])
+    if shutil.which("bluetoothctl"):
+        _run_cmd(["bluetoothctl", "power", "on" if enabled else "off"])
+
+
+def _set_bt_connection(address: str, connect: bool) -> Optional[str]:
+    if not shutil.which("bluetoothctl") or not _MAC_RE.fullmatch(address):
+        return "Bluetooth tool unavailable."
+    ok, _ = _run_cmd(
+        ["bluetoothctl", "connect" if connect else "disconnect", address],
+        timeout=SCAN_TIMEOUT_S,
+    )
+    if not ok:
+        return "Could not update Bluetooth device."
+    return None
+
+
+# --- Energy saver, Night light, Accessibility (powerprofilesctl, redshift, gsettings) ---
+
+
+def _probe_energy_saver() -> Optional[bool]:
+    if not shutil.which("powerprofilesctl"):
+        return None
+    ok, out = _run_cmd(["powerprofilesctl", "get"])
+    if not ok:
+        return None
+    profile = out.strip().lower()
+    if not profile:
+        return None
+    return profile == "power-saver"
+
+
+def _set_energy_saver(enabled: bool) -> None:
+    if shutil.which("powerprofilesctl"):
+        _run_cmd(["powerprofilesctl", "set", "power-saver" if enabled else "balanced"])
+
+
+def _find_gsettings_key(candidates: tuple[tuple[str, str], ...]) -> Optional[tuple[str, str]]:
+    if not shutil.which("gsettings"):
+        return None
+    for schema, key in candidates:
+        ok, out = _run_cmd(["gsettings", "list-keys", schema])
+        if ok and key in out.splitlines():
+            return (schema, key)
+    return None
+
+
+def _read_gsettings_bool(candidates: tuple[tuple[str, str], ...]) -> Optional[bool]:
+    found = _find_gsettings_key(candidates)
+    if found is None:
+        return None
+    schema, key = found
+    ok, out = _run_cmd(["gsettings", "get", schema, key])
+    if not ok:
+        return None
+    val = out.strip().lower()
+    if val == "true":
+        return True
+    if val == "false":
+        return False
+    return None
+
+
+def _write_gsettings_bool(candidates: tuple[tuple[str, str], ...], value: bool) -> bool:
+    found = _find_gsettings_key(candidates)
+    if found is None:
+        return False
+    schema, key = found
+    ok, _ = _run_cmd(["gsettings", "set", schema, key, "true" if value else "false"])
+    return ok
+
+
+def _probe_night_light(redshift_active: bool) -> Optional[bool]:
+    if shutil.which("redshift"):
+        return redshift_active
+    return _read_gsettings_bool(_NIGHT_LIGHT_KEYS)
+
+
+def _set_night_light(enabled: bool) -> bool:
+    if shutil.which("redshift"):
+        if enabled:
+            _run_cmd(["redshift", "-P", "-O", str(_DEFAULT_NIGHT_TEMP_K)])
+        else:
+            _run_cmd(["redshift", "-x"])
+        return True
+    return _write_gsettings_bool(_NIGHT_LIGHT_KEYS, enabled)
+
+
+def _probe_access() -> AccessState:
+    orca_on: Optional[bool] = None
+    if shutil.which("orca"):
+        ok, _ = _run_cmd(["pgrep", "-x", "orca"])
+        orca_on = ok
+    return AccessState(
+        magnifier=_read_gsettings_bool(_MAGNIFIER_KEYS),
+        screen_reader=orca_on,
+        sticky_keys=_read_gsettings_bool(_STICKY_KEYS),
+        slow_keys=_read_gsettings_bool(_SLOW_KEYS),
+        bounce_keys=_read_gsettings_bool(_BOUNCE_KEYS),
+    )
+
+
+def _set_access_item(item: AccessItem, enabled: bool) -> None:
+    if item is AccessItem.MAGNIFIER:
+        _write_gsettings_bool(_MAGNIFIER_KEYS, enabled)
+    elif item is AccessItem.STICKY_KEYS:
+        _write_gsettings_bool(_STICKY_KEYS, enabled)
+    elif item is AccessItem.SLOW_KEYS:
+        _write_gsettings_bool(_SLOW_KEYS, enabled)
+    elif item is AccessItem.BOUNCE_KEYS:
+        _write_gsettings_bool(_BOUNCE_KEYS, enabled)
+    elif item is AccessItem.SCREEN_READER and shutil.which("orca"):
+        if enabled:
+            try:
+                subprocess.Popen(
+                    ["orca"],
+                    start_new_session=True,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except OSError:
+                pass
+        else:
+            _run_cmd(["pkill", "-x", "orca"])
+
+
+# --- Quick Controls Panel ---
+
+
+class ControlsPanel(BasePanel):
+    """GTK 3 Quick Controls tab; system probing runs only while the tab is open."""
+
+    panel_id = PanelId.CONTROLS
 
     def __init__(self, app_ctx: Any) -> None:
         super().__init__(app_ctx)
+        self._state: Optional[ControlsState] = None
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
+        self._service_thread: Optional[threading.Thread] = None
         self._stopped = False
 
-        self._snap: Optional[MediaSnapshot] = None
-        self._last_sig: Optional[tuple[Any, ...]] = None
-        self._last_played: Optional[_LastPlayed] = None
-        self._art_path_loaded = ""
-        self._art_pixbuf: Optional[GdkPixbuf.Pixbuf] = None
-        self._art_accent: Optional[Rgba] = None
-        self._accent_css_key: Optional[Rgba] = None
+        self._action_gen = 0
+        self._detail: Optional[DetailKind] = None
+        self._detail_opened_at: float = 0.0
+        self._rescan_requested = False
+        self._pending: Optional[str] = None
+        self._night_redshift_on = False
+        self._screen_index = 0
 
-        self._preferred_player = ""
-        self._cycle_index = 0
-        self._lyrics_on = False
-        self._closed_lyrics_on = False
-        self._pin_closed_lyrics = False
-        self._lyrics: deque[tuple[tuple[str, str], list[LyricLine]]] = deque(
-            maxlen=LYRICS_CACHE_MAX
-        )
+        self._outputs_open = False
+        self._apps_open = False
+        self._page = 0
+        self._dragging: Optional[tuple[SliderRef, float]] = None
+        self._last_send_ms: Optional[int] = None
+        self._updating_ui = False
 
-        self._volume: Optional[tuple[float, bool]] = None
-        self._sink_input_id: Optional[str] = None
-        self._seek_drag: Optional[float] = None
-        self._vol_drag: Optional[float] = None
-        self._pressed: Optional[tuple[MusicAction, int]] = None
-        self._hover_control: Optional[MusicAction] = None
-        self._shown_pos: Optional[tuple[tuple[str, str], int]] = None
+        # Signatures prevent tearing down list rows during pointer clicks or polls
+        self._tiles_sig: Optional[tuple[Any, ...]] = None
+        self._outputs_sig: Optional[tuple[Any, ...]] = None
+        self._apps_sig: Optional[tuple[Any, ...]] = None
+        self._detail_sig: Optional[tuple[Any, ...]] = None
+        self._app_scales: dict[int, Gtk.Scale] = {}
 
-        self._anim_timer: Optional[int] = None
         self._css_provider = Gtk.CssProvider()
         self._css_attached = False
+        self._theme_sig: Optional[tuple[Rgba, Rgba, Rgba, Rgba]] = None
 
-        self._read_music_cfg()
-        self._poll_thread = threading.Thread(
-            target=self._poll_loop,
-            name="pillqube-music-poll",
-            daemon=True,
-        )
-        self._poll_thread.start()
-
-    # --- Theme & config helpers ---
-
-    def _read_music_cfg(self) -> None:
-        cfg = getattr(self.app, "config", None)
-        if cfg is None:
-            return
-        m = cfg.music
-        self._lyrics_on = bool(m.lyrics)
-        self._closed_lyrics_on = bool(m.closed_lyrics)
-        self._pin_closed_lyrics = bool(m.pin_closed_lyrics)
-        with self._lock:
-            self._preferred_player = m.player or ""
+    # --- Theme & CSS ---
 
     def _theme(self) -> config_mod.Theme:
         cfg = getattr(self.app, "config", None)
         return cfg.active_theme() if cfg is not None else config_mod.Theme()
 
-    def _accent(self) -> Rgba:
-        return self._art_accent if self._art_accent is not None else self._theme().accent
-
-    def _apply_accent_css(self) -> None:
-        accent = self._accent()
-        if accent == self._accent_css_key:
-            return
-        self._accent_css_key = accent
+    def _apply_css(self) -> None:
         theme = self._theme()
-        ink = ink_on(accent)
-        faint = Rgba(theme.text.r, theme.text.g, theme.text.b, 0x16)
-        paused_bg = Rgba(accent.r, accent.g, accent.b, 0x26)
+        sig = (theme.tint, theme.text, theme.subtext, theme.accent)
+        if sig == self._theme_sig:
+            return
+        self._theme_sig = sig
+
+        faint_card = Rgba(theme.text.r, theme.text.g, theme.text.b, 0x12)
+        faint_btn = Rgba(theme.text.r, theme.text.g, theme.text.b, 0x18)
+        faint_chip = Rgba(theme.text.r, theme.text.g, theme.text.b, 0x10)
+        faint_tile = Rgba(theme.text.r, theme.text.g, theme.text.b, 0x16)
+        faint_missing = Rgba(theme.text.r, theme.text.g, theme.text.b, 0x08)
+        faint_row = Rgba(theme.text.r, theme.text.g, theme.text.b, 0x0C)
+        faint_row_sel = Rgba(theme.text.r, theme.text.g, theme.text.b, 0x1A)
+        faint_hover = Rgba(theme.text.r, theme.text.g, theme.text.b, 0x26)
+        mute_bg = Rgba(DANGER.r, DANGER.g, DANGER.b, 0x38)
+        sel_bg = Rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0x30)
+        dim_text = Rgba(theme.subtext.r, theme.subtext.g, theme.subtext.b, 0x90)
+        split_line_on = Rgba(ON_ICON.r, ON_ICON.g, ON_ICON.b, 0x40)
+        split_line_off = Rgba(theme.text.r, theme.text.g, theme.text.b, 0x30)
+        bat_col = battery_colour(
+            bool(self._state and self._state.battery and self._state.battery[1]),
+            theme,
+        )
+
         css = f"""
-        .pq-music-title {{
+        .pq-ctl-card {{
+            background-color: {faint_card.to_css()};
+            border-radius: 14px;
+            padding: 8px;
+        }}
+        .pq-ctl-heading {{
             color: {theme.text.to_css()};
-            font-size: 17px;
+            font-size: 12.5px;
             font-weight: 700;
         }}
-        .pq-music-artist {{
-            color: {accent.to_css()};
-            font-size: 13px;
-            font-weight: 600;
-        }}
-        .pq-music-time {{
+        .pq-ctl-pct {{
             color: {theme.subtext.to_css()};
-            font-size: 12px;
-            font-weight: 600;
+            font-size: 11.5px;
             font-family: monospace;
         }}
-        .pq-music-hint {{
+        .pq-ctl-sub {{
             color: {theme.subtext.to_css()};
             font-size: 11px;
         }}
-        .pq-music-chip {{
+        .pq-ctl-error {{
+            color: {DANGER.to_css()};
+            font-size: 11px;
+        }}
+        .pq-ctl-round-btn {{
             background-image: none;
-            background-color: {faint.to_css()};
+            background-color: {faint_btn.to_css()};
+            color: {theme.text.to_css()};
+            border: none;
+            border-radius: 13px;
+            min-width: 26px;
+            min-height: 26px;
+            padding: 0;
+        }}
+        .pq-ctl-round-btn:hover {{
+            background-color: {faint_hover.to_css()};
+        }}
+        .pq-ctl-round-muted {{
+            background-image: none;
+            background-color: {mute_bg.to_css()};
+            color: {DANGER.to_css()};
+            border: none;
+            border-radius: 13px;
+            min-width: 26px;
+            min-height: 26px;
+            padding: 0;
+        }}
+        .pq-ctl-chip {{
+            background-image: none;
+            background-color: {faint_chip.to_css()};
             color: {theme.subtext.to_css()};
             border: none;
-            border-radius: 9px;
-            padding: 2px 8px;
-            font-size: 10.5px;
-            font-weight: 600;
-            min-height: 18px;
+            border-radius: 12px;
+            padding: 3px 8px;
+            font-size: 11px;
+            min-height: 22px;
         }}
-        .pq-music-chip-btn:hover {{
-            background-color: {Rgba(theme.text.r, theme.text.g, theme.text.b, 0x28).to_css()};
+        .pq-ctl-chip:hover {{
+            background-color: {faint_hover.to_css()};
             color: {theme.text.to_css()};
         }}
-        .pq-music-paused {{
-            background-color: {paused_bg.to_css()};
-            color: {accent.to_css()};
-            border-radius: 9px;
-            padding: 2px 8px;
-            font-size: 10.5px;
-            font-weight: 600;
-        }}
-        .pq-music-pin-on {{
-            background-image: none;
-            background-color: {accent.to_css()};
-            color: {ink.to_css()};
-            border: none;
-            border-radius: 9px;
-            padding: 2px 8px;
-            font-size: 10.5px;
-            font-weight: 600;
-            min-height: 18px;
-        }}
-        .pq-music-lyric-cur {{
-            color: {theme.text.to_css()};
-            font-size: 13.5px;
-            font-weight: 700;
-        }}
-        .pq-music-lyric-next {{
-            color: {theme.subtext.to_css()};
-            font-size: 11.5px;
-        }}
-        .pq-music-icon-btn {{
+        .pq-ctl-icon-btn {{
             background-image: none;
             background-color: transparent;
             color: {theme.subtext.to_css()};
             border: none;
             border-radius: 8px;
             padding: 2px;
-            min-width: 22px;
-            min-height: 22px;
+            min-width: 24px;
+            min-height: 24px;
         }}
-        .pq-music-icon-btn:hover {{
-            background-color: {faint.to_css()};
+        .pq-ctl-icon-btn:hover {{
+            background-color: {faint_btn.to_css()};
             color: {theme.text.to_css()};
+        }}
+        .pq-ctl-back {{
+            background-image: none;
+            background-color: {faint_chip.to_css()};
+            color: {theme.text.to_css()};
+            border: none;
+            border-radius: 10px;
+            min-width: 28px;
+            min-height: 26px;
+            padding: 0;
+        }}
+        .pq-ctl-back:hover {{
+            background-color: {faint_hover.to_css()};
+        }}
+        .pq-ctl-scale trough {{
+            background-color: {faint_hover.to_css()};
+            border-radius: 4px;
+            min-height: 6px;
+        }}
+        .pq-ctl-scale highlight {{
+            background-color: {theme.accent.to_css()};
+            border-radius: 4px;
+            min-height: 6px;
+        }}
+        .pq-ctl-scale.pq-ctl-muted highlight {{
+            background-color: {theme.subtext.to_css()};
+        }}
+        .pq-ctl-scale slider {{
+            background-color: {theme.text.to_css()};
+            border: none;
+            border-radius: 7px;
+            min-width: 14px;
+            min-height: 14px;
+            margin: -4px 0;
+            box-shadow: none;
+        }}
+        .pq-ctl-tile {{
+            background-color: {faint_tile.to_css()};
+            border-radius: 10px;
+        }}
+        .pq-ctl-tile-on {{
+            background-color: {theme.accent.to_css()};
+            border-radius: 10px;
+        }}
+        .pq-ctl-tile-missing {{
+            background-color: {faint_missing.to_css()};
+            border-radius: 10px;
+        }}
+        .pq-ctl-tile button {{
+            background-image: none;
+            background-color: transparent;
+            color: {theme.text.to_css()};
+            border: none;
+            border-radius: 10px;
+            padding: 4px;
+            min-height: 36px;
+        }}
+        .pq-ctl-tile-on button {{
+            color: {ON_ICON.to_css()};
+        }}
+        .pq-ctl-tile-missing button {{
+            color: {dim_text.to_css()};
+        }}
+        .pq-ctl-tile button:hover {{
+            background-color: rgba(255, 255, 255, 0.08);
+        }}
+        .pq-ctl-tile-on button:hover {{
+            background-color: rgba(0, 0, 0, 0.08);
+        }}
+        .pq-ctl-split-sep {{
+            background-color: {split_line_off.to_css()};
+            min-width: 1px;
+            margin: 8px 0;
+        }}
+        .pq-ctl-tile-on .pq-ctl-split-sep {{
+            background-color: {split_line_on.to_css()};
+        }}
+        .pq-ctl-tile-lbl {{
+            color: {theme.text.to_css()};
+            font-size: 11px;
+        }}
+        .pq-ctl-tile-lbl-dim {{
+            color: {dim_text.to_css()};
+            font-size: 11px;
+        }}
+        .pq-ctl-row {{
+            background-color: {faint_row.to_css()};
+            border-radius: 10px;
+            padding: 6px 10px;
+        }}
+        .pq-ctl-row-sel {{
+            background-color: {faint_row_sel.to_css()};
+            border-left: 3px solid {theme.accent.to_css()};
+            border-radius: 10px;
+            padding: 6px 10px;
+        }}
+        .pq-ctl-row-btn {{
+            background-image: none;
+            background-color: {faint_btn.to_css()};
+            color: {theme.text.to_css()};
+            border: none;
+            border-radius: 8px;
+            padding: 3px 10px;
+            font-size: 11px;
+            font-weight: 600;
+            min-height: 24px;
+        }}
+        .pq-ctl-row-btn:hover {{
+            background-color: {faint_hover.to_css()};
+        }}
+        .pq-ctl-out-btn {{
+            background-image: none;
+            background-color: transparent;
+            color: {theme.text.to_css()};
+            border: none;
+            border-radius: 9px;
+            padding: 4px 8px;
+            font-size: 11.5px;
+        }}
+        .pq-ctl-out-btn:hover {{
+            background-color: {faint_btn.to_css()};
+        }}
+        .pq-ctl-out-sel {{
+            background-color: {sel_bg.to_css()};
+            font-weight: 600;
+        }}
+        .pq-ctl-dot {{
+            background-image: none;
+            background-color: {faint_hover.to_css()};
+            border: none;
+            border-radius: 4px;
+            min-width: 7px;
+            min-height: 7px;
+            padding: 0;
+        }}
+        .pq-ctl-dot-on {{
+            background-color: {theme.text.to_css()};
+            min-width: 8px;
+            min-height: 8px;
+        }}
+        .pq-ctl-link {{
+            background-image: none;
+            background-color: transparent;
+            color: {theme.text.to_css()};
+            border: none;
+            padding: 2px 4px;
+            font-size: 11.5px;
+        }}
+        .pq-ctl-link:hover {{
+            text-decoration: underline;
+        }}
+        .pq-ctl-bat-icon {{
+            color: {bat_col.to_css()};
         }}
         """
         try:
             self._css_provider.load_from_data(css.encode("utf-8"))
         except GLib.Error as exc:
-            logger.debug("music CSS update failed: %s", exc)
+            logger.debug("controls CSS update failed: %s", exc)
 
     # --- UI construction ---
+
+    def _make_slider(self, ref: SliderRef) -> Gtk.Scale:
+        scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.0, 1.0, 0.01)
+        scale.set_draw_value(False)
+        scale.set_hexpand(True)
+        scale.set_can_focus(False)
+        scale.get_style_context().add_class("pq-ctl-scale")
+        scale.connect("button-press-event", self._on_slider_press, ref)
+        scale.connect("button-release-event", self._on_slider_release, ref)
+        scale.connect("value-changed", self._on_slider_changed, ref)
+        return scale
 
     def build(self) -> Gtk.Widget:
         screen = Gdk.Screen.get_default()
@@ -930,280 +1531,351 @@ class MusicPanel(BasePanel):
             )
             self._css_attached = True
 
-        self._stack = Gtk.Stack()
-        self._stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
-        self._stack.set_transition_duration(120)
+        self._root_stack = Gtk.Stack()
+        self._root_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self._root_stack.set_transition_duration(100)
 
-        # Empty state page
-        self._empty_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        self._empty_box.set_valign(Gtk.Align.CENTER)
-        self._empty_box.set_halign(Gtk.Align.CENTER)
-        self._empty_title = Gtk.Label(label="Nothing playing")
-        self._empty_title.get_style_context().add_class("pq-title")
-        self._empty_last = Gtk.Label()
-        self._empty_last.get_style_context().add_class("pq-subtext")
-        self._empty_last.set_ellipsize(Pango.EllipsizeMode.END)
-        self._empty_last.set_max_width_chars(44)
-        self._launchers_box = Gtk.FlowBox()
-        self._launchers_box.set_selection_mode(Gtk.SelectionMode.NONE)
-        self._launchers_box.set_column_spacing(6)
-        self._launchers_box.set_row_spacing(6)
-        self._launchers_box.set_max_children_per_line(6)
-        self._launchers_box.set_halign(Gtk.Align.CENTER)
-        self._empty_box.pack_start(self._empty_title, False, False, 0)
-        self._empty_box.pack_start(self._empty_last, False, False, 0)
-        self._empty_box.pack_start(self._launchers_box, False, False, 4)
-        self._stack.add_named(self._empty_box, "empty")
+        # 1. Loading view
+        loading_lbl = Gtk.Label(label="Loading controls…")
+        loading_lbl.get_style_context().add_class("pq-ctl-sub")
+        loading_lbl.set_halign(Gtk.Align.CENTER)
+        loading_lbl.set_valign(Gtk.Align.CENTER)
+        self._root_stack.add_named(loading_lbl, "loading")
 
-        # Playing / paused view
-        self._active_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        self._active_box.set_valign(Gtk.Align.CENTER)
+        # 2. Main controls view (left cards + footer | right tile pages)
+        main_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        columns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
 
-        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        # Left column stack: cards / outputs / apps
+        self._left_stack = Gtk.Stack()
+        self._left_stack.set_transition_type(Gtk.StackTransitionType.NONE)
+        self._left_stack.set_size_request(210, -1)
+        self._left_stack.set_hexpand(False)
 
-        # 1. Album art + equalizer badge
-        self._art_area = Gtk.DrawingArea()
-        self._art_area.set_size_request(ART_CANVAS_PX, ART_CANVAS_PX)
-        self._art_area.set_valign(Gtk.Align.CENTER)
-        self._art_area.connect("draw", self._draw_art)
-        top_row.pack_start(self._art_area, False, False, 0)
+        # 2a. Volume + Brightness cards
+        cards_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
 
-        # 2. Title, artist, and chips
-        mid_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        mid_col.set_valign(Gtk.Align.CENTER)
-        mid_col.set_hexpand(True)
-
-        self._title_lbl = Gtk.Label()
-        self._title_lbl.get_style_context().add_class("pq-music-title")
-        self._title_lbl.set_xalign(0.0)
-        self._title_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-
-        self._artist_lbl = Gtk.Label()
-        self._artist_lbl.get_style_context().add_class("pq-music-artist")
-        self._artist_lbl.set_xalign(0.0)
-        self._artist_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-
-        self._chips_box = Gtk.FlowBox()
-        self._chips_box.set_selection_mode(Gtk.SelectionMode.NONE)
-        self._chips_box.set_homogeneous(False)
-        self._chips_box.set_column_spacing(6)
-        self._chips_box.set_row_spacing(4)
-        self._chips_box.set_max_children_per_line(4)
-        self._chips_box.set_valign(Gtk.Align.CENTER)
-
-        self._app_chip_btn = Gtk.Button()
-        self._app_chip_btn.set_relief(Gtk.ReliefStyle.NONE)
-        self._app_chip_btn.set_focus_on_click(False)
-        self._app_chip_btn.get_style_context().add_class("pq-music-chip")
-        self._app_chip_btn.get_style_context().add_class("pq-music-chip-btn")
-        self._app_chip_btn.connect("clicked", self._on_open_player_clicked)
-
-        self._paused_lbl = Gtk.Label(label="Paused")
-        self._paused_lbl.get_style_context().add_class("pq-music-paused")
-
-        self._dots_area = Gtk.DrawingArea()
-        self._dots_area.set_size_request(36, 20)
-        self._dots_area.add_events(Gdk.EventMask.BUTTON_RELEASE_MASK)
-        self._dots_area.connect("draw", self._draw_player_dots)
-        self._dots_area.connect("button-release-event", self._on_switch_player)
-        self._dots_area.set_tooltip_text("Switch active player")
-
-        self._pin_btn = Gtk.Button()
-        self._pin_btn.set_relief(Gtk.ReliefStyle.NONE)
-        self._pin_btn.set_focus_on_click(False)
-        self._pin_btn.connect("clicked", self._on_toggle_pin_lyrics)
-
-        for chip in (self._app_chip_btn, self._paused_lbl, self._dots_area, self._pin_btn):
-            self._chips_box.add(chip)
-        for child in self._chips_box.get_children():
-            child.set_can_focus(False)
-
-        mid_col.pack_start(self._title_lbl, False, False, 0)
-        mid_col.pack_start(self._artist_lbl, False, False, 0)
-        mid_col.pack_start(self._chips_box, False, False, 2)
-        top_row.pack_start(mid_col, True, True, 0)
-
-        # 3. Transport controls + volume slider
-        right_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        right_col.set_valign(Gtk.Align.CENTER)
-        right_col.set_size_request(CONTROLS_W, -1)
-
-        self._controls_area = Gtk.DrawingArea()
-        self._controls_area.set_size_request(CONTROLS_W, CONTROLS_H)
-        self._controls_area.add_events(
-            Gdk.EventMask.BUTTON_PRESS_MASK
-            | Gdk.EventMask.BUTTON_RELEASE_MASK
-            | Gdk.EventMask.POINTER_MOTION_MASK
-            | Gdk.EventMask.LEAVE_NOTIFY_MASK
-        )
-        self._controls_area.connect("draw", self._draw_controls)
-        self._controls_area.connect("motion-notify-event", self._on_controls_motion)
-        self._controls_area.connect("leave-notify-event", self._on_controls_leave)
-        self._controls_area.connect("button-release-event", self._on_controls_click)
-        right_col.pack_start(self._controls_area, False, False, 0)
-
-        vol_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        self._mute_btn = Gtk.Button()
-        self._mute_btn.set_relief(Gtk.ReliefStyle.NONE)
-        self._mute_btn.set_focus_on_click(False)
-        self._mute_btn.get_style_context().add_class("pq-music-icon-btn")
-        self._mute_icon = Gtk.Image.new_from_icon_name(
+        vol_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        vol_card.get_style_context().add_class("pq-ctl-card")
+        vol_head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self._vol_mute_btn = Gtk.Button()
+        self._vol_mute_btn.set_relief(Gtk.ReliefStyle.NONE)
+        self._vol_mute_btn.set_focus_on_click(False)
+        self._vol_mute_btn.get_style_context().add_class("pq-ctl-round-btn")
+        self._vol_mute_icon = Gtk.Image.new_from_icon_name(
             "audio-volume-high-symbolic", Gtk.IconSize.MENU
         )
-        self._mute_btn.set_image(self._mute_icon)
-        self._mute_btn.connect("clicked", self._on_toggle_mute)
+        self._vol_mute_btn.set_image(self._vol_mute_icon)
+        self._vol_mute_btn.connect("clicked", self._on_speaker_mute)
+        vol_lbl = Gtk.Label(label="Volume")
+        vol_lbl.get_style_context().add_class("pq-ctl-heading")
+        vol_lbl.set_xalign(0.0)
+        vol_lbl.set_hexpand(True)
+        self._vol_pct = Gtk.Label(label="")
+        self._vol_pct.get_style_context().add_class("pq-ctl-pct")
+        self._vol_pct.set_no_show_all(True)
+        vol_head.pack_start(self._vol_mute_btn, False, False, 0)
+        vol_head.pack_start(vol_lbl, True, True, 0)
+        vol_head.pack_start(self._vol_pct, False, False, 0)
 
-        self._vol_area = Gtk.DrawingArea()
-        self._vol_area.set_size_request(90, 22)
-        self._vol_area.set_hexpand(True)
-        self._vol_area.add_events(
-            Gdk.EventMask.BUTTON_PRESS_MASK
-            | Gdk.EventMask.BUTTON_RELEASE_MASK
-            | Gdk.EventMask.POINTER_MOTION_MASK
-            | Gdk.EventMask.SCROLL_MASK
+        self._vol_scale = self._make_slider(SliderRef(SliderKind.VOLUME))
+
+        vol_out_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._output_chip_btn = Gtk.Button()
+        self._output_chip_btn.set_relief(Gtk.ReliefStyle.NONE)
+        self._output_chip_btn.set_focus_on_click(False)
+        self._output_chip_btn.get_style_context().add_class("pq-ctl-chip")
+        out_inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+        out_inner.pack_start(
+            Gtk.Image.new_from_icon_name("audio-speakers-symbolic", Gtk.IconSize.MENU),
+            False,
+            False,
+            0,
         )
-        self._vol_area.connect("draw", self._draw_volume_slider)
-        self._vol_area.connect("button-press-event", self._on_vol_press)
-        self._vol_area.connect("motion-notify-event", self._on_vol_motion)
-        self._vol_area.connect("button-release-event", self._on_vol_release)
-        self._vol_area.connect("scroll-event", self._on_vol_scroll)
-
-        vol_row.pack_start(self._mute_btn, False, False, 0)
-        vol_row.pack_start(self._vol_area, True, True, 0)
-        self._vol_row = vol_row
-        right_col.pack_start(vol_row, False, False, 0)
-        top_row.pack_start(right_col, False, False, 0)
-
-        self._active_box.pack_start(top_row, False, False, 0)
-
-        # Seek bar + timestamps
-        self._seek_area = Gtk.DrawingArea()
-        self._seek_area.set_size_request(-1, 24)
-        self._seek_area.set_hexpand(True)
-        self._seek_area.add_events(
-            Gdk.EventMask.BUTTON_PRESS_MASK
-            | Gdk.EventMask.BUTTON_RELEASE_MASK
-            | Gdk.EventMask.POINTER_MOTION_MASK
+        self._output_chip_lbl = Gtk.Label(label="No output device")
+        self._output_chip_lbl.set_xalign(0.0)
+        self._output_chip_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        self._output_chip_lbl.set_hexpand(True)
+        self._output_chevron = Gtk.Image.new_from_icon_name(
+            "pan-end-symbolic", Gtk.IconSize.MENU
         )
-        self._seek_area.connect("draw", self._draw_seek_bar)
-        self._seek_area.connect("button-press-event", self._on_seek_press)
-        self._seek_area.connect("motion-notify-event", self._on_seek_motion)
-        self._seek_area.connect("button-release-event", self._on_seek_release)
-        self._active_box.pack_start(self._seek_area, False, False, 0)
+        self._output_chevron.set_no_show_all(True)
+        out_inner.pack_start(self._output_chip_lbl, True, True, 0)
+        out_inner.pack_start(self._output_chevron, False, False, 0)
+        self._output_chip_btn.add(out_inner)
+        self._output_chip_btn.connect("clicked", self._on_toggle_outputs)
 
-        time_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        self._time_elapsed = Gtk.Label(label="0:00")
-        self._time_elapsed.get_style_context().add_class("pq-music-time")
-        self._time_elapsed.set_xalign(0.0)
-        self._time_hint = Gtk.Label()
-        self._time_hint.get_style_context().add_class("pq-music-hint")
-        self._time_hint.set_hexpand(True)
-        self._time_left = Gtk.Label(label="-0:00")
-        self._time_left.get_style_context().add_class("pq-music-time")
-        self._time_left.set_xalign(1.0)
-        time_row.pack_start(self._time_elapsed, False, False, 0)
-        time_row.pack_start(self._time_hint, True, True, 0)
-        time_row.pack_start(self._time_left, False, False, 0)
-        self._active_box.pack_start(time_row, False, False, 0)
+        self._apps_btn = Gtk.Button()
+        self._apps_btn.set_relief(Gtk.ReliefStyle.NONE)
+        self._apps_btn.set_focus_on_click(False)
+        self._apps_btn.get_style_context().add_class("pq-ctl-chip")
+        self._apps_btn.set_tooltip_text("Volume per app")
+        self._apps_btn.set_image(
+            Gtk.Image.new_from_icon_name("multimedia-volume-control-symbolic", Gtk.IconSize.MENU)
+        )
+        self._apps_btn.connect("clicked", self._on_toggle_apps)
 
-        # Synced lyrics block (activated once lyrics lookup is connected)
-        self._lyrics_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        self._lyric_cur = Gtk.Label()
-        self._lyric_cur.get_style_context().add_class("pq-music-lyric-cur")
-        self._lyric_cur.set_ellipsize(Pango.EllipsizeMode.END)
-        self._lyric_next = Gtk.Label()
-        self._lyric_next.get_style_context().add_class("pq-music-lyric-next")
-        self._lyric_next.set_ellipsize(Pango.EllipsizeMode.END)
-        self._lyrics_box.pack_start(self._lyric_cur, False, False, 0)
-        self._lyrics_box.pack_start(self._lyric_next, False, False, 0)
-        self._active_box.pack_start(self._lyrics_box, False, False, 2)
+        vol_out_row.pack_start(self._output_chip_btn, True, True, 0)
+        vol_out_row.pack_start(self._apps_btn, False, False, 0)
 
-        self._stack.add_named(self._active_box, "active")
+        vol_card.pack_start(vol_head, False, False, 0)
+        vol_card.pack_start(self._vol_scale, False, False, 0)
+        vol_card.pack_start(vol_out_row, False, False, 0)
 
-        # Show children once so per-widget .hide() calls persist cleanly.
-        self._stack.show_all()
-        self._apply_accent_css()
-        self._refresh_ui()
-        return self._stack
+        # Brightness card
+        br_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        br_card.get_style_context().add_class("pq-ctl-card")
+        br_head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        br_icon_box = Gtk.Box()
+        br_icon_box.get_style_context().add_class("pq-ctl-round-btn")
+        br_icon_box.set_size_request(26, 26)
+        br_icon_box.set_valign(Gtk.Align.CENTER)
+        br_img = Gtk.Image.new_from_icon_name("display-brightness-symbolic", Gtk.IconSize.MENU)
+        br_img.set_halign(Gtk.Align.CENTER)
+        br_img.set_valign(Gtk.Align.CENTER)
+        br_icon_box.pack_start(br_img, True, True, 0)
+        br_lbl = Gtk.Label(label="Brightness")
+        br_lbl.get_style_context().add_class("pq-ctl-heading")
+        br_lbl.set_xalign(0.0)
+        br_lbl.set_hexpand(True)
+        self._br_pct_top = Gtk.Label()
+        self._br_pct_top.get_style_context().add_class("pq-ctl-pct")
+        self._br_pct_top.set_no_show_all(True)
+        self._screen_chip_btn = Gtk.Button()
+        self._screen_chip_btn.set_relief(Gtk.ReliefStyle.NONE)
+        self._screen_chip_btn.set_focus_on_click(False)
+        self._screen_chip_btn.get_style_context().add_class("pq-ctl-chip")
+        self._screen_chip_btn.set_no_show_all(True)
+        self._screen_chip_btn.connect("clicked", self._on_switch_screen)
+        br_head.pack_start(br_icon_box, False, False, 0)
+        br_head.pack_start(br_lbl, True, True, 0)
+        br_head.pack_start(self._br_pct_top, False, False, 0)
+        br_head.pack_start(self._screen_chip_btn, False, False, 0)
+
+        self._br_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._br_scale = self._make_slider(SliderRef(SliderKind.BRIGHTNESS))
+        self._br_pct_row = Gtk.Label()
+        self._br_pct_row.get_style_context().add_class("pq-ctl-pct")
+        self._br_pct_row.set_no_show_all(True)
+        self._br_row.pack_start(self._br_scale, True, True, 0)
+        self._br_row.pack_start(self._br_pct_row, False, False, 0)
+        self._br_row.set_no_show_all(True)
+
+        self._br_na_lbl = Gtk.Label(label="Not adjustable on this screen")
+        self._br_na_lbl.get_style_context().add_class("pq-ctl-sub")
+        self._br_na_lbl.set_xalign(0.0)
+        self._br_na_lbl.set_no_show_all(True)
+
+        br_card.pack_start(br_head, False, False, 0)
+        br_card.pack_start(self._br_row, False, False, 0)
+        br_card.pack_start(self._br_na_lbl, False, False, 0)
+
+        cards_col.pack_start(vol_card, False, False, 0)
+        cards_col.pack_start(br_card, False, False, 0)
+        self._left_stack.add_named(cards_col, "cards")
+
+        # 2b. Sound outputs list
+        out_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        out_card.get_style_context().add_class("pq-ctl-card")
+        out_head = self._build_subcard_header("Sound output", self._on_toggle_outputs)
+        self._outputs_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        out_scroll = Gtk.ScrolledWindow()
+        out_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        out_scroll.set_overlay_scrolling(True)
+        out_scroll.add(self._outputs_box)
+        out_card.pack_start(out_head, False, False, 0)
+        out_card.pack_start(out_scroll, True, True, 0)
+        self._left_stack.add_named(out_card, "outputs")
+
+        # 2c. Per-app volume mixer
+        apps_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        apps_card.get_style_context().add_class("pq-ctl-card")
+        apps_head = self._build_subcard_header("Volume per app", self._on_toggle_apps)
+        self._apps_empty_lbl = Gtk.Label(label="No app is playing sound")
+        self._apps_empty_lbl.get_style_context().add_class("pq-ctl-sub")
+        self._apps_empty_lbl.set_xalign(0.0)
+        self._apps_empty_lbl.set_no_show_all(True)
+        self._apps_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        apps_scroll = Gtk.ScrolledWindow()
+        apps_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        apps_scroll.set_overlay_scrolling(True)
+        apps_scroll.add(self._apps_list_box)
+        apps_card.pack_start(apps_head, False, False, 0)
+        apps_card.pack_start(self._apps_empty_lbl, False, False, 0)
+        apps_card.pack_start(apps_scroll, True, True, 0)
+        self._left_stack.add_named(apps_card, "apps")
+
+        # Right side: paged tiles + page dots
+        right_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        right_row.set_hexpand(True)
+        self._tile_stack = Gtk.Stack()
+        self._tile_stack.set_transition_type(Gtk.StackTransitionType.SLIDE_UP_DOWN)
+        self._tile_stack.set_transition_duration(140)
+        self._tile_stack.add_events(Gdk.EventMask.SCROLL_MASK)
+        self._tile_stack.connect("scroll-event", self._on_tiles_scroll)
+
+        self._dots_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self._dots_box.set_valign(Gtk.Align.CENTER)
+
+        right_row.pack_start(self._tile_stack, True, True, 0)
+        right_row.pack_start(self._dots_box, False, False, 0)
+
+        columns.pack_start(self._left_stack, False, False, 0)
+        columns.pack_start(right_row, True, True, 0)
+
+        # Footer (battery, error, settings button)
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._bat_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+        self._bat_box.set_no_show_all(True)
+        self._bat_icon = Gtk.Image()
+        self._bat_icon.get_style_context().add_class("pq-ctl-bat-icon")
+        self._bat_lbl = Gtk.Label()
+        self._bat_lbl.get_style_context().add_class("pq-ctl-pct")
+        self._bat_box.pack_start(self._bat_icon, False, False, 0)
+        self._bat_box.pack_start(self._bat_lbl, False, False, 0)
+
+        self._footer_err = Gtk.Label()
+        self._footer_err.get_style_context().add_class("pq-ctl-error")
+        self._footer_err.set_xalign(0.0)
+        self._footer_err.set_ellipsize(Pango.EllipsizeMode.END)
+        self._footer_err.set_no_show_all(True)
+
+        self._settings_btn = Gtk.Button()
+        self._settings_btn.set_relief(Gtk.ReliefStyle.NONE)
+        self._settings_btn.set_focus_on_click(False)
+        self._settings_btn.get_style_context().add_class("pq-ctl-icon-btn")
+        self._settings_btn.set_tooltip_text("System settings")
+        self._settings_btn.set_image(
+            Gtk.Image.new_from_icon_name("emblem-system-symbolic", Gtk.IconSize.MENU)
+        )
+        self._settings_btn.connect("clicked", self._on_open_settings)
+
+        footer.pack_start(self._bat_box, False, False, 0)
+        footer.pack_start(self._footer_err, True, True, 0)
+        footer.pack_end(self._settings_btn, False, False, 0)
+
+        main_vbox.pack_start(columns, True, True, 0)
+        main_vbox.pack_start(footer, False, False, 0)
+        self._root_stack.add_named(main_vbox, "main")
+
+        # 3. Detail page (Wi-Fi / Bluetooth / Accessibility / Project / Cast)
+        detail_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        detail_head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        back_btn = Gtk.Button()
+        back_btn.set_relief(Gtk.ReliefStyle.NONE)
+        back_btn.set_focus_on_click(False)
+        back_btn.get_style_context().add_class("pq-ctl-back")
+        back_btn.set_image(Gtk.Image.new_from_icon_name("go-previous-symbolic", Gtk.IconSize.MENU))
+        back_btn.connect("clicked", self._on_detail_back)
+        self._detail_title = Gtk.Label()
+        self._detail_title.get_style_context().add_class("pq-ctl-heading")
+        self._detail_title.set_xalign(0.0)
+        self._detail_radio_sw = Gtk.Switch()
+        self._detail_radio_sw.set_valign(Gtk.Align.CENTER)
+        self._detail_radio_sw.set_can_focus(False)
+        self._detail_radio_sw.set_no_show_all(True)
+        self._detail_radio_sw.connect("state-set", self._on_detail_radio_switch)
+        detail_head.pack_start(back_btn, False, False, 0)
+        detail_head.pack_start(self._detail_title, True, True, 0)
+        detail_head.pack_end(self._detail_radio_sw, False, False, 0)
+
+        self._detail_rows_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self._detail_scroll = Gtk.ScrolledWindow()
+        self._detail_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self._detail_scroll.set_overlay_scrolling(True)
+        self._detail_scroll.add(self._detail_rows_box)
+        self._detail_empty_lbl = Gtk.Label()
+        self._detail_empty_lbl.get_style_context().add_class("pq-ctl-sub")
+        self._detail_empty_lbl.set_line_wrap(True)
+        self._detail_empty_lbl.set_justify(Gtk.Justification.CENTER)
+        self._detail_empty_lbl.set_valign(Gtk.Align.CENTER)
+        self._detail_empty_lbl.set_no_show_all(True)
+
+        detail_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        detail_body.pack_start(self._detail_empty_lbl, True, True, 0)
+        detail_body.pack_start(self._detail_scroll, True, True, 0)
+
+        detail_foot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._detail_link_btn = Gtk.Button()
+        self._detail_link_btn.set_relief(Gtk.ReliefStyle.NONE)
+        self._detail_link_btn.set_focus_on_click(False)
+        self._detail_link_btn.get_style_context().add_class("pq-ctl-link")
+        self._detail_link_btn.connect("clicked", self._on_detail_more_settings)
+        self._detail_err_lbl = Gtk.Label()
+        self._detail_err_lbl.get_style_context().add_class("pq-ctl-error")
+        self._detail_err_lbl.set_xalign(1.0)
+        self._detail_err_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        self._detail_err_lbl.set_no_show_all(True)
+        self._detail_rescan_btn = Gtk.Button()
+        self._detail_rescan_btn.set_relief(Gtk.ReliefStyle.NONE)
+        self._detail_rescan_btn.set_focus_on_click(False)
+        self._detail_rescan_btn.get_style_context().add_class("pq-ctl-icon-btn")
+        self._detail_rescan_btn.set_tooltip_text("Refresh")
+        self._detail_rescan_btn.set_no_show_all(True)
+        self._detail_rescan_btn.set_image(
+            Gtk.Image.new_from_icon_name("view-refresh-symbolic", Gtk.IconSize.MENU)
+        )
+        self._detail_rescan_btn.connect("clicked", self._on_detail_rescan)
+        detail_foot.pack_start(self._detail_link_btn, False, False, 0)
+        detail_foot.pack_start(self._detail_err_lbl, True, True, 0)
+        detail_foot.pack_end(self._detail_rescan_btn, False, False, 0)
+
+        detail_vbox.pack_start(detail_head, False, False, 0)
+        detail_vbox.pack_start(detail_body, True, True, 0)
+        detail_vbox.pack_start(detail_foot, False, False, 0)
+        self._root_stack.add_named(detail_vbox, "detail")
+
+        self._root_stack.show_all()
+        self._root_stack.set_visible_child_name("loading")
+        self._apply_css()
+        return self._root_stack
+
+    def _build_subcard_header(
+        self,
+        title: str,
+        on_back: Callable[[Gtk.Button], None],
+    ) -> Gtk.Widget:
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        btn = Gtk.Button()
+        btn.set_relief(Gtk.ReliefStyle.NONE)
+        btn.set_focus_on_click(False)
+        btn.get_style_context().add_class("pq-ctl-back")
+        btn.set_image(Gtk.Image.new_from_icon_name("go-previous-symbolic", Gtk.IconSize.MENU))
+        btn.connect("clicked", on_back)
+        lbl = Gtk.Label(label=title)
+        lbl.get_style_context().add_class("pq-ctl-heading")
+        lbl.set_xalign(0.0)
+        row.pack_start(btn, False, False, 0)
+        row.pack_start(lbl, True, True, 0)
+        return row
 
     # --- Panel lifecycle ---
 
     def on_open(self) -> None:
         super().on_open()
-        self._read_music_cfg()
-        if self._snap is None and self._widget is not None:
-            self._rebuild_empty_launchers()
-        self._wake_event.set()
-        self._refresh_volume_async()
-        self._refresh_ui()
-        self._ensure_anim_timer()
+        self._apply_css()
+        self._start_service()
 
     def on_close(self) -> None:
         super().on_close()
-        self._seek_drag = None
-        self._vol_drag = None
-        self._hover_control = None
-        self._stop_anim_timer()
-
-    def on_rest(self) -> None:
-        if not self._is_open and self._widget is not None:
-            for child in self._launchers_box.get_children():
-                self._launchers_box.remove(child)
+        self._stop_service()
+        self._dragging = None
+        self._last_send_ms = None
+        self._outputs_open = False
+        self._apps_open = False
+        self._detail = None
+        self._pending = None
+        if self._widget is not None:
+            self._left_stack.set_visible_child_name("cards")
 
     def on_event(self, event_name: str, payload: Any = None) -> None:
         if event_name == "config_changed":
-            self._read_music_cfg()
-            if self._snap is None and self._is_open and self._widget is not None:
-                self._rebuild_empty_launchers()
-            self._wake_event.set()
-            self._refresh_ui()
-        elif event_name == "media_changed":
-            self._apply_snapshot(payload)
-        elif event_name == "lyrics_loaded" and isinstance(payload, tuple) and len(payload) == 2:
-            key, lines = payload
-            self.set_lyrics(key, lines)
-
-    def set_lyrics(self, key: tuple[str, str], lines: list[LyricLine]) -> None:
-        """Store fetched synced lyric lines for ``(title, artist)``."""
-        self._lyrics = deque(
-            (entry for entry in self._lyrics if entry[0] != key),
-            maxlen=LYRICS_CACHE_MAX,
-        )
-        self._lyrics.append((key, list(lines)))
-        self._refresh_ui()
-
-    def tick_ms(self) -> Optional[int]:
-        # MusicPanel animates its own Cairo DrawingAreas directly while open.
-        return None
-
-    def live(self) -> Optional[LiveInfo]:
-        snap = self._snap
-        if snap is None or not snap.playing:
-            return None
-        lines = self._lines_for((snap.title, snap.artist)) if (
-            self._lyrics_on and self._closed_lyrics_on
-        ) else None
-        if lines is not None:
-            lyric_text, next_ms = live_lyric(lines, estimate_position(snap, _now_ms()))
-        else:
-            lyric_text, next_ms = (None, None)
-        return LiveInfo(
-            title=snap.title,
-            artist=snap.artist,
-            playing=True,
-            color=self._art_accent if self._art_accent is not None else Rgba(0xFF, 0xFF, 0xFF, 0xFF),
-            art_path=snap.art_path or None,
-            has_lyrics=bool(lines),
-            lyric=lyric_text,
-            next_lyric_ms=next_ms,
-        )
+            self._theme_sig = None
+            self._apply_css()
 
     def shutdown(self) -> None:
         self._stopped = True
-        self._stop_anim_timer()
-        self._stop_event.set()
-        self._wake_event.set()
-        self._poll_thread.join(timeout=1.5)
+        self._stop_service()
         if self._css_attached:
             screen = Gdk.Screen.get_default()
             if screen is not None:
@@ -1211,797 +1883,985 @@ class MusicPanel(BasePanel):
             self._css_attached = False
         super().shutdown()
 
-    # --- Background MPRIS polling ---
+    # --- Background service thread (active only while tab is open) ---
 
-    def _poll_loop(self) -> None:
-        while not self._stop_event.is_set():
-            with self._lock:
-                pref = self._preferred_player
-                cycle = self._cycle_index
-            snap = _query_media(pref, cycle)
-            art_bytes: Optional[bytes] = None
-            if snap is not None and snap.art_path and snap.art_path != self._art_path_loaded:
-                art_bytes = _read_local_art_bytes(snap.art_path)
-            if self._stop_event.is_set():
-                return
-            GLib.idle_add(self._deliver_poll, snap, art_bytes)
-
-            if self._is_open:
-                wait_s = POLL_OPEN_S
-            elif snap is not None:
-                wait_s = POLL_ACTIVE_S
-            else:
-                wait_s = POLL_IDLE_S
-            self._wake_event.wait(timeout=wait_s)
-            self._wake_event.clear()
-
-    def _deliver_poll(
-        self,
-        snap: Optional[MediaSnapshot],
-        art_bytes: Optional[bytes],
-    ) -> bool:
-        if self._stopped:
-            return False
-
-        # Keep track of art bytes on UI thread so GdkPixbuf stays strictly main-thread.
-        if snap is not None and snap.art_path != self._art_path_loaded:
-            if art_bytes is not None:
-                pixbuf, accent = _decode_art_pixbuf(art_bytes)
-                self._art_pixbuf = pixbuf
-                self._art_accent = accent
-            else:
-                self._art_pixbuf = None
-                self._art_accent = None
-            self._art_path_loaded = snap.art_path
-        elif snap is None or not snap.art_path:
-            if self._art_path_loaded:
-                self._art_pixbuf = None
-                self._art_accent = None
-                self._art_path_loaded = ""
-
-        sig = (
-            None
-            if snap is None
-            else (
-                snap.player_name,
-                snap.title,
-                snap.artist,
-                snap.album,
-                snap.playing,
-                snap.duration_ms,
-                snap.art_path,
-                snap.no_seek,
-                snap.player_index,
-                snap.players,
-            )
+    def _start_service(self) -> None:
+        if self._service_thread is not None and self._service_thread.is_alive():
+            self._wake_event.set()
+            return
+        self._stop_event.clear()
+        self._wake_event.clear()
+        self._service_thread = threading.Thread(
+            target=self._service_loop,
+            name="pillqube-controls",
+            daemon=True,
         )
-        changed = sig != self._last_sig
-        self._last_sig = sig
+        self._service_thread.start()
 
-        if changed and hasattr(self.app, "emit_event"):
-            self.app.emit_event("media_changed", snap)
-        else:
-            self._apply_snapshot(snap)
+    def _stop_service(self) -> None:
+        self._stop_event.set()
+        self._wake_event.set()
+        thread = self._service_thread
+        self._service_thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=0.3)
+
+    def _next_gen(self) -> int:
+        with self._lock:
+            self._action_gen += 1
+            return self._action_gen
+
+    def _get_gen(self) -> int:
+        with self._lock:
+            return self._action_gen
+
+    def _dispatch_action(
+        self,
+        work: Callable[[], Optional[str]],
+    ) -> None:
+        gen = self._next_gen()
+
+        def _runner() -> Optional[str]:
+            try:
+                return work()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("controls action failed: %s", exc)
+                return None
+
+        def _done(err_msg: Optional[str], _exc: Optional[Exception]) -> None:
+            if self._stopped or not self._is_open:
+                return
+            if err_msg and self._state is not None and gen == self._get_gen():
+                self._state.error = err_msg
+                self._pending = None
+                self._refresh_ui()
+            if gen == self._get_gen():
+                # Short settle delay lets NetworkManager/BlueZ/PipeWire finish updating
+                GLib.timeout_add(int(SETTLE_DELAY_S * 1000), self._wake_after_action)
+
+        run_background(_runner, _done)
+
+    def _wake_after_action(self) -> bool:
+        if not self._stopped and self._is_open:
+            self._wake_event.set()
         return False
 
-    def _apply_snapshot(self, snap: Optional[MediaSnapshot]) -> None:
-        previous = self._snap
-        if previous is not None and snap is None:
-            self._last_played = _LastPlayed(
-                title=previous.title,
-                artist=previous.artist,
-                pixbuf=self._art_pixbuf,
+    def _service_loop(self) -> None:
+        while not self._stop_event.is_set():
+            with self._lock:
+                gen = self._action_gen
+                detail = self._detail
+                detail_opened = self._detail_opened_at
+                do_rescan = self._rescan_requested
+                self._rescan_requested = False
+                redshift_on = self._night_redshift_on
+                screen_idx = self._screen_index
+
+            volume, mic_muted, outputs, apps = _probe_audio()
+            battery = _probe_battery()
+            backlights = _probe_backlight_screens()
+            display_outputs, xrandr_screens, project_mode = _probe_xrandr_displays()
+            screens = backlights if backlights else xrandr_screens
+            if screens:
+                idx = screen_idx % len(screens)
+                cur_screen = screens[idx]
+                brightness: Optional[float] = cur_screen.level
+                screen_label: Optional[str] = cur_screen.label
+            else:
+                idx = 0
+                brightness = None
+                screen_label = None
+
+            wifi_on, wifi_name, wifi_iface, networks = _probe_wifi(
+                scan_list=(detail is DetailKind.WIFI),
+                rescan=do_rescan,
             )
-            if self._is_open and self._widget is not None:
-                self._rebuild_empty_launchers()
+            bt_on, bt_connected, bt_devices = _probe_bluetooth(
+                scan_devices=(detail is DetailKind.BLUETOOTH),
+            )
+            if wifi_on is None and bt_on is None:
+                airplane: Optional[bool] = None
+            else:
+                airplane = all(
+                    state is False for state in (wifi_on, bt_on) if state is not None
+                )
+            energy_saver = _probe_energy_saver()
+            night_light = _probe_night_light(redshift_on)
+            access = _probe_access()
 
-        track_changed = (
-            previous is None
-            or snap is None
-            or previous.player_name != snap.player_name
-            or previous.title != snap.title
-            or previous.playing != snap.playing
-        )
-        self._snap = snap
-        if track_changed:
-            self._shown_pos = None
-            if snap is not None and self._is_open:
-                self._refresh_volume_async()
+            list_ready = detail not in (DetailKind.WIFI, DetailKind.BLUETOOTH) or (
+                (detail is DetailKind.WIFI and (wifi_on is not True or networks or not do_rescan))
+                or (detail is DetailKind.BLUETOOTH and (bt_on is not True or bool(bt_devices) or (time.monotonic() - detail_opened) >= 1.0))
+            )
+            list_slow = (
+                detail is DetailKind.BLUETOOTH
+                and bt_on is True
+                and not bt_devices
+                and (time.monotonic() - detail_opened) >= BT_SLOW_SECONDS
+            )
 
-        self._refresh_ui()
-        self._ensure_anim_timer()
+            fresh = ControlsState(
+                gen=gen,
+                volume=volume,
+                mic_muted=mic_muted,
+                outputs=outputs,
+                apps=apps,
+                brightness=brightness,
+                screen_label=screen_label,
+                screen_index=idx,
+                screens=screens,
+                battery=battery,
+                wifi=wifi_on,
+                wifi_name=wifi_name,
+                wifi_iface=wifi_iface,
+                networks=networks,
+                bluetooth=bt_on,
+                bt_connected=bt_connected,
+                bt_devices=bt_devices,
+                airplane=airplane,
+                energy_saver=energy_saver,
+                night_light=night_light,
+                hotspot=None,
+                nearby=None,
+                live_captions=None,
+                access=access,
+                project=project_mode,
+                display_outputs=display_outputs,
+                list_ready=list_ready,
+                list_slow=list_slow,
+                error=None,
+            )
 
-    def _refresh_volume_async(self) -> None:
-        snap = self._snap
-        player = snap.player_name if snap is not None else ""
-
-        def _done(result: Any, err: Optional[Exception]) -> None:
-            if self._stopped or err is not None or not isinstance(result, tuple):
+            if self._stop_event.is_set():
                 return
-            vol, sink_id = result
-            self._volume = vol
-            self._sink_input_id = sink_id
-            self._update_volume_widgets()
+            GLib.idle_add(self._deliver_state, fresh)
+            self._wake_event.wait(timeout=POLL_INTERVAL_S)
+            self._wake_event.clear()
 
-        run_background(lambda: _find_player_volume(player), _done)
+    def _deliver_state(self, incoming: ControlsState) -> bool:
+        if self._stopped or not self._is_open:
+            return False
+        if incoming.gen < self._get_gen():
+            return False
+        self._pending = None
+        self._state = merged(incoming, self._dragging)
+        self._screen_index = self._state.screen_index
+        self._refresh_ui()
+        return False
 
     # --- UI updates ---
-
-    def _lines_for(self, key: tuple[str, str]) -> Optional[list[LyricLine]]:
-        for cached_key, lines in self._lyrics:
-            if cached_key == key:
-                return lines
-        return None
-
-    def _rebuild_empty_launchers(self) -> None:
-        for child in self._launchers_box.get_children():
-            self._launchers_box.remove(child)
-        icons_only = bool(getattr(self.app.config.music, "icons_only", False)) if hasattr(
-            self.app, "config"
-        ) else False
-        apps = _find_installed_players(self._preferred_player)
-        for app_info in apps:
-            btn = Gtk.Button()
-            btn.set_relief(Gtk.ReliefStyle.NONE)
-            btn.set_focus_on_click(False)
-            btn.get_style_context().add_class("pq-music-chip")
-            btn.get_style_context().add_class("pq-music-chip-btn")
-            btn.set_tooltip_text(app_info.get_name())
-            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
-            gicon = app_info.get_icon()
-            if gicon is not None:
-                box.pack_start(
-                    Gtk.Image.new_from_gicon(gicon, Gtk.IconSize.MENU),
-                    False,
-                    False,
-                    0,
-                )
-            if not icons_only:
-                box.pack_start(Gtk.Label(label=app_info.get_name()), False, False, 0)
-            btn.add(box)
-            btn.connect("clicked", self._on_launch_app, app_info)
-            self._launchers_box.add(btn)
-        for child in self._launchers_box.get_children():
-            child.set_can_focus(False)
-        self._launchers_box.show_all()
 
     def _refresh_ui(self) -> None:
         if self._widget is None:
             return
-        self._apply_accent_css()
-        snap = self._snap
-        if snap is None:
-            if self._last_played is not None and self._last_played.title:
-                sub = (
-                    f"{self._last_played.title} — {self._last_played.artist}"
-                    if self._last_played.artist
-                    else self._last_played.title
+        self._theme_sig = None
+        self._apply_css()
+        st = self._state
+        if st is None:
+            self._root_stack.set_visible_child_name("loading")
+            return
+
+        if self._detail is not None:
+            self._root_stack.set_visible_child_name("detail")
+            self._update_detail(st, self._detail)
+            return
+
+        self._root_stack.set_visible_child_name("main")
+        self._update_volume_card(st)
+        self._update_brightness_card(st)
+        self._update_footer(st)
+
+        if self._apps_open:
+            self._left_stack.set_visible_child_name("apps")
+            self._update_apps_list(st)
+        elif self._outputs_open:
+            self._left_stack.set_visible_child_name("outputs")
+            self._update_outputs_list(st)
+        else:
+            self._left_stack.set_visible_child_name("cards")
+
+        self._update_tiles(st)
+
+    def _update_volume_card(self, st: ControlsState) -> None:
+        self._updating_ui = True
+        try:
+            has = st.volume is not None
+            level, muted = st.volume if st.volume is not None else (0.0, False)
+            self._vol_mute_btn.set_sensitive(has)
+            self._vol_scale.set_sensitive(has)
+            self._vol_mute_icon.set_from_icon_name(
+                volume_icon_name(level, muted), Gtk.IconSize.MENU
+            )
+            mute_ctx = self._vol_mute_btn.get_style_context()
+            if muted:
+                mute_ctx.remove_class("pq-ctl-round-btn")
+                mute_ctx.add_class("pq-ctl-round-muted")
+            else:
+                mute_ctx.remove_class("pq-ctl-round-muted")
+                mute_ctx.add_class("pq-ctl-round-btn")
+
+            scale_ctx = self._vol_scale.get_style_context()
+            if muted or not has:
+                scale_ctx.add_class("pq-ctl-muted")
+            else:
+                scale_ctx.remove_class("pq-ctl-muted")
+
+            if has:
+                self._vol_pct.set_text(_format_percent(level))
+                self._vol_pct.show()
+                if self._dragging is None or self._dragging[0].kind is not SliderKind.VOLUME:
+                    self._vol_scale.set_value(level)
+            else:
+                self._vol_pct.hide()
+                self._vol_scale.set_value(0.0)
+
+            active_out = next((o.name for o in st.outputs if o.default), "No output device")
+            self._output_chip_lbl.set_text(active_out)
+            multi = len(st.outputs) > 1
+            self._output_chip_btn.set_sensitive(multi)
+            self._output_chevron.set_visible(multi)
+        finally:
+            self._updating_ui = False
+
+    def _update_brightness_card(self, st: ControlsState) -> None:
+        self._updating_ui = True
+        try:
+            has = st.brightness is not None
+            multi_screens = len(st.screens) > 1 and st.screen_label is not None
+            if multi_screens:
+                self._br_pct_top.hide()
+                self._screen_chip_btn.set_label(st.screen_label or "Screen")
+                self._screen_chip_btn.show()
+            else:
+                self._screen_chip_btn.hide()
+                if has and st.brightness is not None:
+                    self._br_pct_top.set_text(_format_percent(st.brightness))
+                    self._br_pct_top.show()
+                else:
+                    self._br_pct_top.hide()
+
+            if has and st.brightness is not None:
+                self._br_na_lbl.hide()
+                self._br_row.show()
+                if multi_screens:
+                    self._br_pct_row.set_text(_format_percent(st.brightness))
+                    self._br_pct_row.show()
+                else:
+                    self._br_pct_row.hide()
+                if self._dragging is None or self._dragging[0].kind is not SliderKind.BRIGHTNESS:
+                    self._br_scale.set_value(st.brightness)
+            else:
+                self._br_row.hide()
+                self._br_na_lbl.show()
+        finally:
+            self._updating_ui = False
+
+    def _update_footer(self, st: ControlsState) -> None:
+        if st.battery is not None:
+            pct, charging = st.battery
+            self._bat_icon.set_from_icon_name(
+                battery_icon_name(pct, charging), Gtk.IconSize.MENU
+            )
+            self._bat_lbl.set_text(f"{pct}%")
+            self._bat_box.show()
+        else:
+            self._bat_box.hide()
+
+        if st.error:
+            self._footer_err.set_text(st.error)
+            self._footer_err.show()
+        else:
+            self._footer_err.hide()
+
+    def _update_outputs_list(self, st: ControlsState) -> None:
+        sig = tuple((o.id, o.name, o.default) for o in st.outputs)
+        if sig == self._outputs_sig:
+            return
+        self._outputs_sig = sig
+        for child in self._outputs_box.get_children():
+            self._outputs_box.remove(child)
+        for out in st.outputs:
+            btn = Gtk.Button()
+            btn.set_relief(Gtk.ReliefStyle.NONE)
+            btn.set_focus_on_click(False)
+            ctx = btn.get_style_context()
+            ctx.add_class("pq-ctl-out-btn")
+            if out.default:
+                ctx.add_class("pq-ctl-out-sel")
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            lbl = Gtk.Label(label=out.name)
+            lbl.set_xalign(0.0)
+            lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            lbl.set_hexpand(True)
+            row.pack_start(lbl, True, True, 0)
+            if out.default:
+                row.pack_end(
+                    Gtk.Image.new_from_icon_name("object-select-symbolic", Gtk.IconSize.MENU),
+                    False,
+                    False,
+                    0,
                 )
-                self._empty_last.set_text(f"Last played: {sub}")
-                self._empty_last.show()
-            else:
-                self._empty_last.hide()
-            self._stack.set_visible_child_name("empty")
+            btn.add(row)
+            btn.connect("clicked", self._on_pick_output, out.id)
+            self._outputs_box.pack_start(btn, False, False, 0)
+        self._outputs_box.show_all()
+
+    def _update_apps_list(self, st: ControlsState) -> None:
+        if not st.apps:
+            self._apps_sig = ()
+            for child in self._apps_list_box.get_children():
+                self._apps_list_box.remove(child)
+            self._app_scales.clear()
+            self._apps_empty_lbl.show()
             return
 
-        self._stack.set_visible_child_name("active")
-        self._title_lbl.set_text(snap.title or "Unknown title")
-        friendly = app_name(snap.app_id)
-        if snap.artist:
-            self._artist_lbl.set_text(snap.artist)
-            if friendly:
-                self._app_chip_btn.set_label(friendly)
-                self._app_chip_btn.set_tooltip_text(f"Open {friendly}")
-                self._app_chip_btn.show()
-            else:
-                self._app_chip_btn.hide()
-        else:
-            self._artist_lbl.set_text(friendly or snap.player_name)
-            self._app_chip_btn.hide()
+        self._apps_empty_lbl.hide()
+        struct_sig = tuple((a.key, a.name, a.muted) for a in st.apps)
+        if struct_sig != self._apps_sig:
+            self._apps_sig = struct_sig
+            for child in self._apps_list_box.get_children():
+                self._apps_list_box.remove(child)
+            self._app_scales.clear()
+            for idx, app in enumerate(st.apps):
+                box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                lbl = Gtk.Label(label=app.name)
+                lbl.get_style_context().add_class("pq-ctl-sub")
+                lbl.set_xalign(0.0)
+                lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+                mute_btn = Gtk.Button()
+                mute_btn.set_relief(Gtk.ReliefStyle.NONE)
+                mute_btn.set_focus_on_click(False)
+                mute_btn.get_style_context().add_class("pq-ctl-icon-btn")
+                mute_btn.set_image(
+                    Gtk.Image.new_from_icon_name(
+                        volume_icon_name(app.level, app.muted), Gtk.IconSize.MENU
+                    )
+                )
+                mute_btn.connect("clicked", self._on_app_mute, idx)
+                scale = self._make_slider(SliderRef(SliderKind.APP, idx))
+                if app.muted:
+                    scale.get_style_context().add_class("pq-ctl-muted")
+                self._app_scales[idx] = scale
+                row.pack_start(mute_btn, False, False, 0)
+                row.pack_start(scale, True, True, 0)
+                box.pack_start(lbl, False, False, 0)
+                box.pack_start(row, False, False, 0)
+                self._apps_list_box.pack_start(box, False, False, 0)
+            self._apps_list_box.show_all()
 
-        self._paused_lbl.set_visible(not snap.playing)
+        self._updating_ui = True
+        try:
+            for idx, app in enumerate(st.apps):
+                scale = self._app_scales.get(idx)
+                if scale is None:
+                    continue
+                if self._dragging is not None and self._dragging[0] == SliderRef(SliderKind.APP, idx):
+                    continue
+                scale.set_value(app.level)
+        finally:
+            self._updating_ui = False
 
-        if snap.players > 1:
-            n_dots = min(snap.players, PLAYER_DOTS_MAX)
-            dots_w = int(n_dots * DOT_STEP + 10)
-            self._dots_area.set_size_request(dots_w, 20)
-            self._dots_area.show()
-            self._dots_area.queue_draw()
-        else:
-            self._dots_area.hide()
-
-        show_pin = self._lyrics_on and self._closed_lyrics_on
-        if show_pin:
-            self._pin_btn.set_label("Pinned" if self._pin_closed_lyrics else "Pin lyrics")
-            ctx = self._pin_btn.get_style_context()
-            if self._pin_closed_lyrics:
-                ctx.remove_class("pq-music-chip")
-                ctx.remove_class("pq-music-chip-btn")
-                ctx.add_class("pq-music-pin-on")
-            else:
-                ctx.remove_class("pq-music-pin-on")
-                ctx.add_class("pq-music-chip")
-                ctx.add_class("pq-music-chip-btn")
-            self._pin_btn.show()
-        else:
-            self._pin_btn.hide()
-
-        self._update_volume_widgets()
-        self._update_times_and_lyrics()
-        self._art_area.queue_draw()
-        self._controls_area.queue_draw()
-        self._seek_area.queue_draw()
-
-    def _update_volume_widgets(self) -> None:
-        if self._widget is None:
+    def _update_tiles(self, st: ControlsState) -> None:
+        tiles = build_tiles(st)
+        sig = tuple((t.id, t.icon_name, t.label, t.suffix, t.state, t.kind) for t in tiles)
+        if sig == self._tiles_sig:
             return
-        if self._volume is None:
-            self._vol_row.hide()
-            return
-        self._vol_row.show()
-        level, muted = self._volume
-        if muted or level <= 0.0:
-            icon = "audio-volume-muted-symbolic"
-        elif level < 0.34:
-            icon = "audio-volume-low-symbolic"
-        elif level < 0.67:
-            icon = "audio-volume-medium-symbolic"
-        else:
-            icon = "audio-volume-high-symbolic"
-        self._mute_icon.set_from_icon_name(icon, Gtk.IconSize.MENU)
-        self._vol_area.queue_draw()
+        self._tiles_sig = sig
 
-    def _update_times_and_lyrics(self) -> None:
-        snap = self._snap
-        if snap is None or self._widget is None:
-            return
-        now = _now_ms()
-        key = (snap.title, snap.artist)
-        last = (
-            self._shown_pos[1]
-            if (self._shown_pos is not None and self._shown_pos[0] == key)
-            else None
+        for child in self._tile_stack.get_children():
+            self._tile_stack.remove(child)
+        for child in self._dots_box.get_children():
+            self._dots_box.remove(child)
+
+        n_pages = max(1, (len(tiles) + TILES_PER_PAGE - 1) // TILES_PER_PAGE)
+        self._page = max(0, min(self._page, n_pages - 1))
+
+        for p_idx in range(n_pages):
+            grid = Gtk.Grid()
+            grid.set_column_spacing(8)
+            grid.set_row_spacing(8)
+            grid.set_column_homogeneous(True)
+            grid.set_valign(Gtk.Align.CENTER)
+            chunk = tiles[p_idx * TILES_PER_PAGE : (p_idx + 1) * TILES_PER_PAGE]
+            for pos, spec in enumerate(chunk):
+                cell = self._build_tile_widget(spec)
+                grid.attach(cell, pos % 3, pos // 3, 1, 1)
+            self._tile_stack.add_named(grid, f"page-{p_idx}")
+
+        if n_pages > 1:
+            for p_idx in range(n_pages):
+                dot = Gtk.Button()
+                dot.set_relief(Gtk.ReliefStyle.NONE)
+                dot.set_focus_on_click(False)
+                dot.get_style_context().add_class("pq-ctl-dot")
+                if p_idx == self._page:
+                    dot.get_style_context().add_class("pq-ctl-dot-on")
+                dot.connect("clicked", self._on_pick_page, p_idx)
+                self._dots_box.pack_start(dot, False, False, 0)
+
+        self._tile_stack.show_all()
+        self._dots_box.show_all()
+        self._tile_stack.set_visible_child_name(f"page-{self._page}")
+
+    def _build_tile_widget(self, spec: TileSpec) -> Gtk.Widget:
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        btn_wrap = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        wrap_ctx = btn_wrap.get_style_context()
+        if spec.state is TileState.ON:
+            wrap_ctx.add_class("pq-ctl-tile-on")
+        elif spec.state is TileState.MISSING:
+            wrap_ctx.add_class("pq-ctl-tile-missing")
+        else:
+            wrap_ctx.add_class("pq-ctl-tile")
+
+        live = spec.state is not TileState.MISSING
+        if spec.kind is TileKind.SPLIT:
+            left_btn = Gtk.Button()
+            left_btn.set_relief(Gtk.ReliefStyle.NONE)
+            left_btn.set_focus_on_click(False)
+            left_btn.set_hexpand(True)
+            left_btn.set_sensitive(live)
+            left_btn.set_image(Gtk.Image.new_from_icon_name(spec.icon_name, Gtk.IconSize.MENU))
+            left_btn.connect("clicked", self._on_tile_toggle, spec.id)
+
+            sep = Gtk.Box()
+            sep.get_style_context().add_class("pq-ctl-split-sep")
+
+            right_btn = Gtk.Button()
+            right_btn.set_relief(Gtk.ReliefStyle.NONE)
+            right_btn.set_focus_on_click(False)
+            right_btn.set_sensitive(live)
+            right_btn.set_image(Gtk.Image.new_from_icon_name("pan-end-symbolic", Gtk.IconSize.MENU))
+            right_btn.connect("clicked", self._on_tile_more, spec.id)
+
+            btn_wrap.pack_start(left_btn, True, True, 0)
+            btn_wrap.pack_start(sep, False, False, 0)
+            btn_wrap.pack_start(right_btn, False, False, 0)
+        elif spec.kind is TileKind.OPEN:
+            btn = Gtk.Button()
+            btn.set_relief(Gtk.ReliefStyle.NONE)
+            btn.set_focus_on_click(False)
+            btn.set_hexpand(True)
+            btn.set_sensitive(live)
+            inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+            inner.set_halign(Gtk.Align.CENTER)
+            inner.pack_start(
+                Gtk.Image.new_from_icon_name(spec.icon_name, Gtk.IconSize.MENU),
+                False,
+                False,
+                0,
+            )
+            inner.pack_start(
+                Gtk.Image.new_from_icon_name("pan-end-symbolic", Gtk.IconSize.MENU),
+                False,
+                False,
+                0,
+            )
+            btn.add(inner)
+            btn.connect("clicked", self._on_tile_more, spec.id)
+            btn_wrap.pack_start(btn, True, True, 0)
+        else:
+            btn = Gtk.Button()
+            btn.set_relief(Gtk.ReliefStyle.NONE)
+            btn.set_focus_on_click(False)
+            btn.set_hexpand(True)
+            btn.set_sensitive(live)
+            btn.set_image(Gtk.Image.new_from_icon_name(spec.icon_name, Gtk.IconSize.MENU))
+            btn.connect("clicked", self._on_tile_toggle, spec.id)
+            btn_wrap.pack_start(btn, True, True, 0)
+
+        lbl_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        lbl_row.set_halign(Gtk.Align.CENTER)
+        name_lbl = Gtk.Label(label=spec.label)
+        name_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        name_lbl.set_max_width_chars(12 if spec.suffix else 15)
+        name_lbl.get_style_context().add_class(
+            "pq-ctl-tile-lbl" if live else "pq-ctl-tile-lbl-dim"
         )
-        pos = steady_position(last, estimate_position(snap, now), snap.playing)
-        self._shown_pos = (key, pos)
-
-        duration = snap.duration_ms
-        if duration > 0:
-            frac = self._seek_drag if self._seek_drag is not None else (pos / float(duration))
-            shown = int(_clamp(frac, 0.0, 1.0) * duration)
-            self._time_elapsed.set_text(fmt_time(shown))
-            self._time_left.set_text(f"-{fmt_time(left_ms(duration, shown))}")
-            self._time_hint.set_text("")
-        else:
-            self._time_elapsed.set_text(fmt_time(pos) if pos > 0 else "--:--")
-            self._time_left.set_text("--:--")
-            self._time_hint.set_text("Player doesn't report progress")
-
-        lines = self._lines_for(key) if self._lyrics_on else None
-        if self._lyrics_on and lines is not None:
-            if not lines:
-                self._lyric_cur.set_text(NO_LYRICS_TEXT)
-                self._lyric_next.set_text("")
-                self._lyric_next.hide()
-                self._lyrics_box.show()
-                return
-            idx = current_line(lines, pos)
-            if idx is not None:
-                cur_text = lines[idx].text
-                nxt_text = lines[idx + 1].text if (idx + 1 < len(lines)) else ""
-                self._lyric_cur.set_text(cur_text)
-                self._lyric_next.set_text(nxt_text)
-                self._lyric_next.set_visible(bool(nxt_text))
-                self._lyrics_box.show()
-                return
-        self._lyrics_box.hide()
-
-    # --- Animation timer (only while open & playing/fading) ---
-
-    def _needs_animation(self) -> bool:
-        if not self._is_open or self._stopped:
-            return False
-        if self._snap is not None and self._snap.playing and self._snap.duration_ms > 0:
-            return True
-        if self._pressed is not None and (_now_ms() - self._pressed[1]) <= PRESS_MS:
-            return True
-        return False
-
-    def _ensure_anim_timer(self) -> None:
-        if self._needs_animation():
-            if self._anim_timer is None:
-                self._anim_timer = GLib.timeout_add(FRAME_MS, self._on_anim_tick)
-        else:
-            self._stop_anim_timer()
-
-    def _stop_anim_timer(self) -> None:
-        if self._anim_timer is not None:
-            GLib.source_remove(self._anim_timer)
-            self._anim_timer = None
-
-    def _on_anim_tick(self) -> bool:
-        if not self._needs_animation():
-            self._anim_timer = None
-            if self._widget is not None:
-                self._controls_area.queue_draw()
-            return False
-        self._update_times_and_lyrics()
-        self._art_area.queue_draw()
-        self._seek_area.queue_draw()
-        if self._pressed is not None:
-            self._controls_area.queue_draw()
-            if (_now_ms() - self._pressed[1]) > PRESS_MS:
-                self._pressed = None
-        return True
-
-    # --- Cairo drawing ---
-
-    def _draw_art(self, widget: Gtk.DrawingArea, cr: cairo.Context) -> bool:
-        theme = self._theme()
-        accent = self._accent()
-        playing = self._snap.playing if self._snap is not None else False
-        phase = wave_phase(_now_ms()) if playing else None
-        ax = ART_PAD_PX
-        ay = max(0.0, (widget.get_allocated_height() - ART_PX) / 2.0)
-
-        if phase is not None:
-            cx = ax + ART_PX / 2.0
-            cy = ay + ART_PX / 2.0
-            grad = cairo.RadialGradient(cx, cy, ART_PX * 0.2, cx, cy, ART_PX * 0.62)
-            grad.add_color_stop_rgba(
-                0.0, accent.r / 255.0, accent.g / 255.0, accent.b / 255.0, GLOW_ALPHA / 255.0
+        lbl_row.pack_start(name_lbl, False, False, 0)
+        if spec.suffix:
+            suf_lbl = Gtk.Label(label=spec.suffix)
+            suf_lbl.get_style_context().add_class(
+                "pq-ctl-tile-lbl" if live else "pq-ctl-tile-lbl-dim"
             )
-            grad.add_color_stop_rgba(1.0, accent.r / 255.0, accent.g / 255.0, accent.b / 255.0, 0.0)
-            cr.set_source(grad)
-            cr.arc(cx, cy, ART_PX * 0.62, 0.0, math.tau)
-            cr.fill()
+            lbl_row.pack_start(suf_lbl, False, False, 0)
 
-        cr.save()
-        _rounded_rect(cr, ax, ay, ART_PX, ART_PX, ART_RADIUS)
-        if self._art_pixbuf is not None:
-            cr.clip()
-            pb_w = float(self._art_pixbuf.get_width())
-            sx = ART_PX / pb_w
-            cr.translate(ax, ay)
-            cr.scale(sx, sx)
-            Gdk.cairo_set_source_pixbuf(cr, self._art_pixbuf, 0.0, 0.0)
-            cr.paint()
+        col.pack_start(btn_wrap, False, False, 0)
+        col.pack_start(lbl_row, False, False, 0)
+        return col
+
+    def _update_detail(self, st: ControlsState, kind: DetailKind) -> None:
+        self._detail_title.set_text(_detail_title(kind))
+        link_text, _ = _detail_settings_link(kind)
+        self._detail_link_btn.set_label(link_text)
+        self._detail_rescan_btn.set_visible(kind in (DetailKind.WIFI, DetailKind.BLUETOOTH))
+
+        if st.error:
+            self._detail_err_lbl.set_text(st.error)
+            self._detail_err_lbl.show()
         else:
-            _set_rgba(cr, Rgba(theme.text.r, theme.text.g, theme.text.b, 0x14))
-            cr.fill()
-            # Simple music note icon placeholder
-            _set_rgba(cr, theme.subtext)
-            nx, ny = ax + ART_PX / 2.0, ay + ART_PX / 2.0
-            cr.arc(nx - 6.0, ny + 9.0, 5.0, 0.0, math.tau)
-            cr.fill()
-            cr.arc(nx + 9.0, ny + 5.0, 5.0, 0.0, math.tau)
-            cr.fill()
-            cr.set_line_width(3.0)
-            cr.move_to(nx - 2.0, ny + 9.0)
-            cr.line_to(nx - 2.0, ny - 13.0)
-            cr.line_to(nx + 13.0, ny - 17.0)
-            cr.line_to(nx + 13.0, ny + 5.0)
-            cr.stroke()
-        cr.restore()
+            self._detail_err_lbl.hide()
 
-        if phase is None:
-            _rounded_rect(cr, ax, ay, ART_PX, ART_PX, ART_RADIUS)
-            _set_rgba(cr, Rgba(0, 0, 0, PAUSED_SHADE))
-            cr.fill()
-
-        # Corner equalizer badge
-        rx, ry, rw, rh = ax + ART_PX - 22.0, ay + ART_PX - 22.0, 28.0, 28.0
-        _rounded_rect(cr, rx, ry, rw, rh, 9.5)
-        _set_rgba(cr, Rgba(theme.tint.r, theme.tint.g, theme.tint.b, 0xFF))
-        cr.fill()
-
-        bx, by, bw, bh = rx + 3.0, ry + 3.0, rw - 6.0, rh - 6.0
-        _rounded_rect(cr, bx, by, bw, bh, 7.5)
-        _set_rgba(cr, accent)
-        cr.fill()
-
-        ink = ink_on(accent)
-        bar_w, gap, tall = 2.6, 2.4, bh * 0.56
-        x0 = bx + (bw - 3.0 * bar_w - 2.0 * gap) / 2.0
-        bottom = by + (bh + tall) / 2.0
-        _set_rgba(cr, ink)
-        for idx, frac in enumerate(eq_bars(phase)):
-            bar_h = tall * frac
-            _rounded_rect(cr, x0 + idx * (bar_w + gap), bottom - bar_h, bar_w, bar_h, bar_w / 2.0)
-            cr.fill()
-        return False
-
-    def _draw_player_dots(self, widget: Gtk.DrawingArea, cr: cairo.Context) -> bool:
-        snap = self._snap
-        if snap is None or snap.players <= 1:
-            return False
-        theme = self._theme()
-        accent = self._accent()
-        w = widget.get_allocated_width()
-        h = widget.get_allocated_height()
-        n = min(snap.players, PLAYER_DOTS_MAX)
-        active = min(snap.player_index, n - 1)
-
-        _rounded_rect(cr, 0.0, 1.0, w, h - 2.0, (h - 2.0) / 2.0)
-        _set_rgba(cr, Rgba(theme.text.r, theme.text.g, theme.text.b, 0x16))
-        cr.fill()
-
-        start_x = (w - (n - 1) * DOT_STEP) / 2.0
-        cy = h / 2.0
-        for i in range(n):
-            radius = 3.2 if i == active else 2.4
-            _set_rgba(cr, accent if i == active else theme.subtext)
-            cr.arc(start_x + i * DOT_STEP, cy, radius, 0.0, math.tau)
-            cr.fill()
-        return False
-
-    def _control_centers(self, width: float) -> tuple[float, float, float]:
-        return (width - PREV_FROM_RIGHT, width - PLAY_FROM_RIGHT, width - NEXT_FROM_RIGHT)
-
-    def _hit_control(self, x: float, y: float, width: float) -> Optional[MusicAction]:
-        prev_x, play_x, next_x = self._control_centers(width)
-        for cx, action, radius in (
-            (prev_x, MusicAction.PREV, BUTTON_R),
-            (play_x, MusicAction.PLAY_PAUSE, PLAY_LIGHT_R),
-            (next_x, MusicAction.NEXT, BUTTON_R),
-        ):
-            if math.hypot(x - cx, y - CONTROLS_CY) <= radius:
-                return action
-        return None
-
-    def _draw_soft_triangle(
-        self,
-        cr: cairo.Context,
-        pts: tuple[tuple[float, float], tuple[float, float], tuple[float, float]],
-    ) -> None:
-        cr.move_to(pts[0][0], pts[0][1])
-        cr.line_to(pts[1][0], pts[1][1])
-        cr.line_to(pts[2][0], pts[2][1])
-        cr.close_path()
-        cr.fill_preserve()
-        cr.set_line_width(2.4)
-        cr.set_line_join(cairo.LINE_JOIN_ROUND)
-        cr.stroke()
-
-    def _draw_skip(
-        self,
-        cr: cairo.Context,
-        cx: float,
-        cy: float,
-        size: float,
-        direction: float,
-        colour: Rgba,
-    ) -> None:
-        w = size * 0.5
-        h = size * 0.62
-        first = cx - direction * w * 5.0 / 6.0
-        _set_rgba(cr, colour)
-        for x0 in (first, first + direction * w):
-            self._draw_soft_triangle(
-                cr,
-                ((x0, cy - h / 2.0), (x0 + direction * w, cy), (x0, cy + h / 2.0)),
-            )
-
-    def _draw_controls(self, widget: Gtk.DrawingArea, cr: cairo.Context) -> bool:
-        theme = self._theme()
-        accent = self._accent()
-        playing = self._snap.playing if self._snap is not None else False
-        w = float(widget.get_allocated_width())
-        prev_x, play_x, next_x = self._control_centers(w)
-        cy = CONTROLS_CY
-
-        # Hover highlight ring
-        if self._hover_control is not None:
-            hx, hr = {
-                MusicAction.PREV: (prev_x, BUTTON_R),
-                MusicAction.PLAY_PAUSE: (play_x, PLAY_LIGHT_R),
-                MusicAction.NEXT: (next_x, BUTTON_R),
-            }[self._hover_control]
-            _set_rgba(cr, Rgba(theme.text.r, theme.text.g, theme.text.b, 0x1E))
-            cr.arc(hx, cy, hr, 0.0, math.tau)
-            cr.fill()
-
-        # Fading click glow
-        if self._pressed is not None:
-            p_action, p_at = self._pressed
-            strength = press_glow(_now_ms() - p_at)
-            if strength is not None:
-                px = {
-                    MusicAction.PREV: prev_x,
-                    MusicAction.PLAY_PAUSE: play_x,
-                    MusicAction.NEXT: next_x,
-                }.get(p_action)
-                if px is not None:
-                    grow = BUTTON_R * (0.9 + 0.35 * (1.0 - strength))
-                    _set_rgba(cr, Rgba(theme.text.r, theme.text.g, theme.text.b, int(strength * 64)))
-                    cr.arc(px, cy, grow, 0.0, math.tau)
-                    cr.fill()
-
-        self._draw_skip(cr, prev_x, cy, 18.0, -1.0, theme.text)
-        _set_rgba(cr, accent)
-        cr.arc(play_x, cy, PLAY_R, 0.0, math.tau)
-        cr.fill()
-
-        ink = ink_on(accent)
-        _set_rgba(cr, ink)
-        if playing:
-            bar_w = 18.0 * 0.3
-            _rounded_rect(cr, play_x - 18.0 * 0.12 - bar_w, cy - 9.0, bar_w, 18.0, 2.5)
-            cr.fill()
-            _rounded_rect(cr, play_x + 18.0 * 0.12, cy - 9.0, bar_w, 18.0, 2.5)
-            cr.fill()
-        else:
-            cx_play = play_x + 2.0
-            self._draw_soft_triangle(
-                cr,
-                ((cx_play - 18.0 * 0.36, cy - 9.0), (cx_play + 9.0, cy), (cx_play - 18.0 * 0.36, cy + 9.0)),
-            )
-
-        self._draw_skip(cr, next_x, cy, 18.0, 1.0, theme.text)
-        return False
-
-    def _draw_seek_bar(self, widget: Gtk.DrawingArea, cr: cairo.Context) -> bool:
-        snap = self._snap
-        if snap is None:
-            return False
-        theme = self._theme()
-        accent = self._accent()
-        w = float(widget.get_allocated_width())
-        cy = float(widget.get_allocated_height()) / 2.0
-        x0, x1 = 3.0, max(3.0, w - 3.0)
-
-        now = _now_ms()
-        if self._seek_drag is not None:
-            frac = self._seek_drag
-        elif snap.duration_ms > 0:
-            frac = estimate_position(snap, now) / float(snap.duration_ms)
-        else:
-            frac = 0.0
-        frac = _clamp(frac, 0.0, 1.0)
-        thumb = x0 + (x1 - x0) * frac
-
-        cr.set_line_width(3.0)
-        cr.set_line_cap(cairo.LINE_CAP_ROUND)
-        cr.set_line_join(cairo.LINE_JOIN_ROUND)
-
-        if thumb - 6.0 > x0:
-            end_x = thumb - 6.0
-            if snap.playing and snap.duration_ms > 0:
-                ph = wave_phase(now)
-                _set_rgba(cr, accent)
-                step = 2.5
-                x = x0
-                cr.move_to(x, cy + math.sin((x - x0) / WAVE_LEN * math.tau + ph) * WAVE_AMP * min(1.0, (x - x0) / 10.0))
-                while x < end_x:
-                    x = min(end_x, x + step)
-                    env = min(1.0, (x - x0) / 10.0, (end_x - x) / 10.0)
-                    y = cy + math.sin((x - x0) / WAVE_LEN * math.tau - ph) * WAVE_AMP * max(0.0, env)
-                    cr.line_to(x, y)
-                cr.stroke()
+        radio_val: Optional[bool] = None
+        if kind is DetailKind.WIFI:
+            radio_val = st.wifi
+        elif kind is DetailKind.BLUETOOTH:
+            radio_val = st.bluetooth
+        self._updating_ui = True
+        try:
+            if radio_val is not None:
+                self._detail_radio_sw.set_active(radio_val)
+                self._detail_radio_sw.set_state(radio_val)
+                self._detail_radio_sw.show()
             else:
-                _set_rgba(cr, Rgba(accent.r, accent.g, accent.b, 0xA0))
-                cr.move_to(x0, cy)
-                cr.line_to(end_x, cy)
-                cr.stroke()
+                self._detail_radio_sw.hide()
+        finally:
+            self._updating_ui = False
 
-        if thumb + 6.0 < x1:
-            _set_rgba(cr, Rgba(theme.text.r, theme.text.g, theme.text.b, 0x2E))
-            cr.move_to(thumb + 6.0, cy)
-            cr.line_to(x1, cy)
-            cr.stroke()
+        rows = self._build_detail_rows(kind, st)
+        if not rows:
+            self._detail_sig = None
+            for child in self._detail_rows_box.get_children():
+                self._detail_rows_box.remove(child)
+            self._detail_scroll.hide()
+            self._detail_empty_lbl.set_text(_detail_empty_text(kind, st))
+            self._detail_empty_lbl.show()
+            return
 
-        _rounded_rect(cr, thumb - 2.0, cy - 8.0, 4.0, 16.0, 2.0)
-        _set_rgba(cr, theme.text)
-        cr.fill()
+        self._detail_empty_lbl.hide()
+        self._detail_scroll.show()
+        sig = (kind, self._pending, tuple(rows))
+        if sig == self._detail_sig:
+            return
+        self._detail_sig = sig
+
+        for child in self._detail_rows_box.get_children():
+            self._detail_rows_box.remove(child)
+
+        for icon_name, title, sub, selected, ctrl_kind, ctrl_val, callback in rows:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            row.get_style_context().add_class(
+                "pq-ctl-row-sel" if selected else "pq-ctl-row"
+            )
+            row.pack_start(
+                Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.MENU),
+                False,
+                False,
+                0,
+            )
+            text_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            text_col.set_valign(Gtk.Align.CENTER)
+            t_lbl = Gtk.Label(label=title)
+            t_lbl.set_xalign(0.0)
+            t_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            t_lbl.get_style_context().add_class("pq-ctl-heading")
+            text_col.pack_start(t_lbl, False, False, 0)
+            if sub:
+                s_lbl = Gtk.Label(label=sub)
+                s_lbl.set_xalign(0.0)
+                s_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                s_lbl.get_style_context().add_class("pq-ctl-sub")
+                text_col.pack_start(s_lbl, False, False, 0)
+            row.pack_start(text_col, True, True, 0)
+
+            if ctrl_kind == "button" and callback is not None:
+                btn = Gtk.Button(label=str(ctrl_val))
+                btn.set_relief(Gtk.ReliefStyle.NONE)
+                btn.set_focus_on_click(False)
+                btn.get_style_context().add_class("pq-ctl-row-btn")
+                btn.connect("clicked", lambda _b, cb=callback: cb())
+                row.pack_end(btn, False, False, 0)
+            elif ctrl_kind == "switch" and callback is not None:
+                sw = Gtk.Switch()
+                sw.set_active(bool(ctrl_val))
+                sw.set_valign(Gtk.Align.CENTER)
+                sw.set_can_focus(False)
+                sw.connect(
+                    "state-set",
+                    lambda _s, active, cb=callback: (cb(active), False)[1],
+                )
+                row.pack_end(sw, False, False, 0)
+            elif ctrl_kind == "pick" and callback is not None:
+                if selected:
+                    row.pack_end(
+                        Gtk.Image.new_from_icon_name(
+                            "object-select-symbolic", Gtk.IconSize.MENU
+                        ),
+                        False,
+                        False,
+                        0,
+                    )
+                btn = Gtk.Button()
+                btn.set_relief(Gtk.ReliefStyle.NONE)
+                btn.set_focus_on_click(False)
+                btn.add(row)
+                btn.connect("clicked", lambda _b, cb=callback: cb())
+                self._detail_rows_box.pack_start(btn, False, False, 0)
+                continue
+
+            self._detail_rows_box.pack_start(row, False, False, 0)
+
+        self._detail_rows_box.show_all()
+
+    def _build_detail_rows(
+        self,
+        kind: DetailKind,
+        st: ControlsState,
+    ) -> list[tuple[str, str, Optional[str], bool, str, Any, Optional[Callable[..., None]]]]:
+        rows: list[
+            tuple[str, str, Optional[str], bool, str, Any, Optional[Callable[..., None]]]
+        ] = []
+        if kind is DetailKind.WIFI:
+            for net in st.networks:
+                if self._pending == net.ssid:
+                    sub = "Working on it…"
+                elif net.connected and net.secure:
+                    sub = "Connected, secured"
+                elif net.connected:
+                    sub = "Connected"
+                elif net.secure:
+                    sub = "Secured"
+                else:
+                    sub = "Open network"
+                label = "Disconnect" if net.connected else "Connect"
+                rows.append(
+                    (
+                        wifi_icon_name(net.bars, net.secure),
+                        net.ssid,
+                        sub,
+                        net.connected,
+                        "button",
+                        label,
+                        lambda n=net: self._on_wifi_row(n),
+                    )
+                )
+        elif kind is DetailKind.BLUETOOTH:
+            for dev in st.bt_devices:
+                if self._pending == dev.address:
+                    sub = "Working on it…"
+                elif dev.connected and dev.battery is not None:
+                    sub = f"Connected · {dev.battery}%"
+                elif dev.connected:
+                    sub = "Connected"
+                else:
+                    sub = "Paired"
+                icon = "audio-headphones-symbolic" if dev.audio else "bluetooth-symbolic"
+                if dev.audio:
+                    label = "Disconnect" if dev.connected else "Connect"
+                    cb: Optional[Callable[..., None]] = lambda d=dev: self._on_bt_row(d)
+                    ctrl = "button"
+                else:
+                    label = ""
+                    cb = None
+                    ctrl = "none"
+                rows.append((icon, dev.name, sub, dev.connected, ctrl, label, cb))
+        elif kind is DetailKind.ACCESSIBILITY:
+            items: tuple[tuple[AccessItem, str, str, Optional[bool]], ...] = (
+                (AccessItem.MAGNIFIER, "zoom-in-symbolic", "Magnifier", st.access.magnifier),
+                (AccessItem.SCREEN_READER, "audio-speakers-symbolic", "Screen reader", st.access.screen_reader),
+                (AccessItem.STICKY_KEYS, "input-keyboard-symbolic", "Sticky keys", st.access.sticky_keys),
+                (AccessItem.SLOW_KEYS, "input-keyboard-symbolic", "Slow keys", st.access.slow_keys),
+                (AccessItem.BOUNCE_KEYS, "input-keyboard-symbolic", "Bounce keys", st.access.bounce_keys),
+            )
+            for item, icon, title, val in items:
+                if val is None:
+                    continue
+                rows.append(
+                    (
+                        icon,
+                        title,
+                        None,
+                        False,
+                        "switch",
+                        val,
+                        lambda active, it=item: self._on_access_row(it, active),
+                    )
+                )
+        elif kind is DetailKind.PROJECT and len(st.display_outputs) >= 2:
+            for mode in ProjectMode:
+                rows.append(
+                    (
+                        "video-display-symbolic",
+                        mode.label,
+                        None,
+                        st.project is mode,
+                        "pick",
+                        None,
+                        lambda m=mode: self._on_project_row(m),
+                    )
+                )
+        return rows
+
+    # --- UI callbacks ---
+
+    def _on_slider_press(self, _widget: Gtk.Widget, _event: Any, ref: SliderRef) -> bool:
+        val = self._current_slider_value(ref)
+        self._dragging = (ref, val)
         return False
 
-    def _draw_volume_slider(self, widget: Gtk.DrawingArea, cr: cairo.Context) -> bool:
-        if self._volume is None:
-            return False
-        theme = self._theme()
-        accent = self._accent()
-        level, muted = self._volume
-        frac = _clamp(self._vol_drag if self._vol_drag is not None else level, 0.0, 1.0)
-
-        w = float(widget.get_allocated_width())
-        cy = float(widget.get_allocated_height()) / 2.0
-        x0, x1 = 4.0, max(4.0, w - 6.0)
-        fill_x = x0 + (x1 - x0) * frac
-
-        _rounded_rect(cr, x0, cy - 2.0, x1 - x0, 4.0, 2.0)
-        _set_rgba(cr, Rgba(theme.text.r, theme.text.g, theme.text.b, 0x2A))
-        cr.fill()
-
-        if fill_x > x0:
-            _rounded_rect(cr, x0, cy - 2.0, fill_x - x0, 4.0, 2.0)
-            _set_rgba(cr, theme.subtext if muted else accent)
-            cr.fill()
-
-        _set_rgba(cr, theme.text)
-        cr.arc(fill_x, cy, 5.5, 0.0, math.tau)
-        cr.fill()
+    def _on_slider_release(self, widget: Gtk.Scale, _event: Any, ref: SliderRef) -> bool:
+        val = _clamp(widget.get_value(), 0.0, 1.0)
+        self._dragging = None
+        self._apply_slider(ref, val, done=True)
         return False
 
-    # --- User interaction ---
+    def _on_slider_changed(self, widget: Gtk.Scale, ref: SliderRef) -> None:
+        if self._updating_ui:
+            return
+        val = _clamp(widget.get_value(), 0.0, 1.0)
+        is_dragging = self._dragging is not None and self._dragging[0] == ref
+        if is_dragging:
+            self._dragging = (ref, val)
+        self._apply_slider(ref, val, done=(not is_dragging))
 
-    def _on_controls_motion(self, widget: Gtk.DrawingArea, event: Gdk.EventMotion) -> bool:
-        hit = self._hit_control(event.x, event.y, float(widget.get_allocated_width()))
-        if hit != self._hover_control:
-            self._hover_control = hit
-            widget.queue_draw()
-        return False
+    def _current_slider_value(self, ref: SliderRef) -> float:
+        st = self._state
+        if st is None:
+            return 0.0
+        if ref.kind is SliderKind.VOLUME and st.volume is not None:
+            return st.volume[0]
+        if ref.kind is SliderKind.BRIGHTNESS and st.brightness is not None:
+            return st.brightness
+        if ref.kind is SliderKind.APP and 0 <= ref.app_index < len(st.apps):
+            return st.apps[ref.app_index].level
+        return 0.0
 
-    def _on_controls_leave(self, widget: Gtk.DrawingArea, _event: Any) -> bool:
-        if self._hover_control is not None:
-            self._hover_control = None
-            widget.queue_draw()
-        return False
+    def _apply_slider(self, ref: SliderRef, value: float, *, done: bool) -> None:
+        st = self._state
+        if st is None:
+            return
+        work: Optional[Callable[[], Optional[str]]] = None
+        if ref.kind is SliderKind.VOLUME and st.volume is not None:
+            muted = st.volume[1] and value <= 0.0
+            st.volume = (value, muted)
+            self._vol_pct.set_text(_format_percent(value))
+            self._vol_mute_icon.set_from_icon_name(
+                volume_icon_name(value, muted), Gtk.IconSize.MENU
+            )
+            work = lambda v=value: (_set_volume(v), None)[1]
+        elif ref.kind is SliderKind.BRIGHTNESS and st.screens:
+            idx = self._screen_index % len(st.screens)
+            screen = st.screens[idx]
+            st.brightness = value
+            st.screens[idx] = replace(screen, level=value)
+            txt = _format_percent(value)
+            self._br_pct_top.set_text(txt)
+            self._br_pct_row.set_text(txt)
+            work = lambda sc=screen, v=value: (_set_brightness(sc, v), None)[1]
+        elif ref.kind is SliderKind.APP and 0 <= ref.app_index < len(st.apps):
+            app = st.apps[ref.app_index]
+            st.apps[ref.app_index] = replace(
+                app,
+                level=value,
+                muted=(app.muted and value <= 0.0),
+            )
+            work = lambda key=app.key, v=value: (_set_app_volume(key, v), None)[1]
 
-    def _on_controls_click(self, widget: Gtk.DrawingArea, event: Gdk.EventButton) -> bool:
-        if event.button != 1:
-            return False
-        action = self._hit_control(event.x, event.y, float(widget.get_allocated_width()))
-        if action is not None:
-            self._trigger_music_action(action)
-        return True
-
-    def _trigger_music_action(self, action: MusicAction, seek_frac: float = 0.0) -> None:
-        snap = self._snap
-        if snap is None:
+        if work is None:
             return
         now = _now_ms()
-        if action not in (MusicAction.SEEK, MusicAction.SWITCH):
-            self._pressed = (action, now)
+        if should_send(self._last_send_ms, now, done):
+            self._last_send_ms = None if done else now
+            self._dispatch_action(work)
 
-        if action is MusicAction.PLAY_PAUSE:
-            est = estimate_position(snap, now)
-            updated = replace(snap, position_ms=est, updated_at_ms=now, playing=not snap.playing)
-            self._snap = updated
-            self._shown_pos = None
-            run_background(lambda: _send_player_action(snap.player_name, action))
-        elif action in (MusicAction.NEXT, MusicAction.PREV):
-            self._snap = replace(snap, position_ms=0, updated_at_ms=now)
-            self._shown_pos = None
-            run_background(lambda: _send_player_action(snap.player_name, action))
-        elif action is MusicAction.SEEK:
-            clamped = _clamp(seek_frac, 0.0, 1.0)
-            target_ms = int(clamped * snap.duration_ms)
-            self._snap = replace(snap, position_ms=target_ms, updated_at_ms=now)
-            self._shown_pos = None
-            run_background(
-                lambda: _send_player_action(snap.player_name, action, clamped, snap.duration_ms)
-            )
-        elif action is MusicAction.SWITCH:
-            with self._lock:
-                self._cycle_index += 1
-            self._wake_event.set()
+    def _on_speaker_mute(self, _button: Gtk.Button) -> None:
+        st = self._state
+        if st is None or st.volume is None:
             return
-
+        level, muted = st.volume
+        new_muted = not muted
+        st.volume = (level, new_muted)
+        self._dispatch_action(lambda m=new_muted: (_set_speaker_mute(m), None)[1])
         self._refresh_ui()
-        self._ensure_anim_timer()
+
+    def _on_toggle_outputs(self, _button: Gtk.Button) -> None:
+        self._outputs_open = not self._outputs_open
+        self._apps_open = False
+        self._outputs_sig = None
+        self._refresh_ui()
+
+    def _on_pick_output(self, _button: Gtk.Button, sink_id: str) -> None:
+        self._outputs_open = False
+        if self._state is not None:
+            self._state.outputs = [
+                replace(o, default=(o.id == sink_id)) for o in self._state.outputs
+            ]
+        self._dispatch_action(lambda sid=sink_id: (_set_output_device(sid), None)[1])
+        self._refresh_ui()
+
+    def _on_toggle_apps(self, _button: Gtk.Button) -> None:
+        self._apps_open = not self._apps_open
+        self._outputs_open = False
+        self._apps_sig = None
+        self._refresh_ui()
+
+    def _on_app_mute(self, _button: Gtk.Button, index: int) -> None:
+        st = self._state
+        if st is None or not (0 <= index < len(st.apps)):
+            return
+        app = st.apps[index]
+        new_muted = not app.muted
+        st.apps[index] = replace(app, muted=new_muted)
+        self._dispatch_action(lambda k=app.key, m=new_muted: (_set_app_mute(k, m), None)[1])
+        self._refresh_ui()
+
+    def _on_switch_screen(self, _button: Gtk.Button) -> None:
+        st = self._state
+        if st is None or len(st.screens) <= 1:
+            return
+        self._screen_index = (self._screen_index + 1) % len(st.screens)
+        st.screen_index = self._screen_index
+        chosen = st.screens[self._screen_index]
+        st.brightness = chosen.level
+        st.screen_label = chosen.label
+        self._refresh_ui()
+
+    def _on_tile_toggle(self, _button: Gtk.Button, tile_id: TileId) -> None:
+        st = self._state
+        if st is None:
+            return
+        if tile_id is TileId.WIFI and st.wifi is not None:
+            nxt = not st.wifi
+            st.wifi = nxt
+            self._dispatch_action(lambda v=nxt: (_set_wifi(v), None)[1])
+        elif tile_id is TileId.BLUETOOTH and st.bluetooth is not None:
+            nxt = not st.bluetooth
+            st.bluetooth = nxt
+            self._dispatch_action(lambda v=nxt: (_set_bluetooth(v), None)[1])
+        elif tile_id is TileId.AIRPLANE and st.airplane is not None:
+            nxt = not st.airplane
+            st.airplane = nxt
+            self._dispatch_action(lambda v=nxt: (_set_airplane(v), None)[1])
+        elif tile_id is TileId.ENERGY_SAVER and st.energy_saver is not None:
+            nxt = not st.energy_saver
+            st.energy_saver = nxt
+            self._dispatch_action(lambda v=nxt: (_set_energy_saver(v), None)[1])
+        elif tile_id is TileId.NIGHT_LIGHT and st.night_light is not None:
+            nxt = not st.night_light
+            st.night_light = nxt
+            with self._lock:
+                self._night_redshift_on = nxt
+            self._dispatch_action(lambda v=nxt: (_set_night_light(v), None)[1])
+        elif tile_id is TileId.MIC and st.mic_muted is not None:
+            nxt_muted = not st.mic_muted
+            st.mic_muted = nxt_muted
+            self._dispatch_action(lambda m=nxt_muted: (_set_mic_mute(m), None)[1])
+        self._refresh_ui()
+
+    def _on_tile_more(self, _button: Gtk.Button, tile_id: TileId) -> None:
+        kind = detail_kind_of(tile_id)
+        if kind is None:
+            return
+        with self._lock:
+            self._detail = kind
+            self._detail_opened_at = time.monotonic()
+            self._rescan_requested = (kind is DetailKind.WIFI)
+        self._detail_sig = None
+        self._pending = None
+        self._refresh_ui()
         self._wake_event.set()
 
-    def _seek_frac_from_event(self, widget: Gtk.DrawingArea, x: float) -> float:
-        w = max(1.0, float(widget.get_allocated_width()) - 6.0)
-        return _clamp((x - 3.0) / w, 0.0, 1.0)
+    def _on_detail_back(self, _button: Gtk.Button) -> None:
+        with self._lock:
+            self._detail = None
+            self._rescan_requested = False
+        self._detail_sig = None
+        self._pending = None
+        self._refresh_ui()
+        self._wake_event.set()
 
-    def _can_seek(self) -> bool:
-        return self._snap is not None and self._snap.duration_ms > 0 and not self._snap.no_seek
+    def _on_detail_rescan(self, _button: Gtk.Button) -> None:
+        with self._lock:
+            self._rescan_requested = True
+            self._detail_opened_at = time.monotonic()
+        if self._state is not None:
+            self._state.list_ready = False
+            self._state.list_slow = False
+            self._state.error = None
+        self._refresh_ui()
+        self._wake_event.set()
 
-    def _on_seek_press(self, widget: Gtk.DrawingArea, event: Gdk.EventButton) -> bool:
-        if event.button != 1 or not self._can_seek():
+    def _on_detail_radio_switch(self, _switch: Gtk.Switch, active: bool) -> bool:
+        if self._updating_ui or self._state is None:
             return False
-        self._seek_drag = self._seek_frac_from_event(widget, event.x)
-        self._update_times_and_lyrics()
-        widget.queue_draw()
-        return True
+        if self._detail is DetailKind.WIFI:
+            self._state.wifi = active
+            self._dispatch_action(lambda v=active: (_set_wifi(v), None)[1])
+        elif self._detail is DetailKind.BLUETOOTH:
+            self._state.bluetooth = active
+            self._dispatch_action(lambda v=active: (_set_bluetooth(v), None)[1])
+        return False
 
-    def _on_seek_motion(self, widget: Gtk.DrawingArea, event: Gdk.EventMotion) -> bool:
-        if self._seek_drag is None:
+    def _on_detail_more_settings(self, _button: Gtk.Button) -> None:
+        if self._detail is None:
+            return
+        _, page = _detail_settings_link(self._detail)
+        _open_system_settings(page)
+        if hasattr(self.app, "collapse"):
+            self.app.collapse()
+
+    def _on_open_settings(self, _button: Gtk.Button) -> None:
+        _open_system_settings("")
+        if hasattr(self.app, "collapse"):
+            self.app.collapse()
+
+    def _on_wifi_row(self, net: WifiNet) -> None:
+        self._pending = net.ssid
+        if self._state is not None:
+            self._state.error = None
+        if net.connected:
+            iface = net.iface or (self._state.wifi_iface if self._state else "") or ""
+            self._dispatch_action(lambda i=iface: (_disconnect_wifi(i), None)[1])
+        else:
+            self._dispatch_action(lambda s=net.ssid: _connect_wifi(s))
+        self._refresh_ui()
+
+    def _on_bt_row(self, dev: BtDevice) -> None:
+        self._pending = dev.address
+        if self._state is not None:
+            self._state.error = None
+        want = not dev.connected
+        self._dispatch_action(lambda addr=dev.address, c=want: _set_bt_connection(addr, c))
+        self._refresh_ui()
+
+    def _on_access_row(self, item: AccessItem, active: bool) -> None:
+        if self._state is not None:
+            self._state.access = replace(self._state.access, **{item.value: active})
+        self._dispatch_action(lambda it=item, v=active: (_set_access_item(it, v), None)[1])
+
+    def _on_project_row(self, mode: ProjectMode) -> None:
+        if self._state is None:
+            return
+        outputs = list(self._state.display_outputs)
+        self._state.project = mode
+        self._dispatch_action(lambda m=mode, out=outputs: (_apply_project_mode(m, out), None)[1])
+        self._refresh_ui()
+
+    def _on_pick_page(self, _button: Gtk.Button, page_idx: int) -> None:
+        self._page = page_idx
+        self._tiles_sig = None
+        self._refresh_ui()
+
+    def _on_tiles_scroll(self, _widget: Gtk.Widget, event: Gdk.EventScroll) -> bool:
+        if self._state is None:
             return False
-        self._seek_drag = self._seek_frac_from_event(widget, event.x)
-        self._update_times_and_lyrics()
-        widget.queue_draw()
-        return True
-
-    def _on_seek_release(self, widget: Gtk.DrawingArea, event: Gdk.EventButton) -> bool:
-        if event.button != 1 or self._seek_drag is None:
+        n_pages = max(1, (len(build_tiles(self._state)) + TILES_PER_PAGE - 1) // TILES_PER_PAGE)
+        if n_pages <= 1:
             return False
-        frac = self._seek_frac_from_event(widget, event.x)
-        self._seek_drag = None
-        self._trigger_music_action(MusicAction.SEEK, frac)
-        return True
-
-    def _vol_frac_from_event(self, widget: Gtk.DrawingArea, x: float) -> float:
-        w = max(1.0, float(widget.get_allocated_width()) - 10.0)
-        return _clamp((x - 4.0) / w, 0.0, 1.0)
-
-    def _set_volume_level(self, level: float) -> None:
-        clamped = _clamp(level, 0.0, 1.0)
-        muted = self._volume[1] if self._volume is not None else False
-        if clamped > 0.0:
-            muted = False
-        self._volume = (clamped, muted)
-        sink_id = self._sink_input_id
-        run_background(lambda: _apply_pactl_volume(clamped, sink_id))
-        self._update_volume_widgets()
-
-    def _on_vol_press(self, widget: Gtk.DrawingArea, event: Gdk.EventButton) -> bool:
-        if event.button != 1 or self._volume is None:
-            return False
-        self._vol_drag = self._vol_frac_from_event(widget, event.x)
-        self._set_volume_level(self._vol_drag)
-        return True
-
-    def _on_vol_motion(self, widget: Gtk.DrawingArea, event: Gdk.EventMotion) -> bool:
-        if self._vol_drag is None:
-            return False
-        self._vol_drag = self._vol_frac_from_event(widget, event.x)
-        self._set_volume_level(self._vol_drag)
-        return True
-
-    def _on_vol_release(self, widget: Gtk.DrawingArea, event: Gdk.EventButton) -> bool:
-        if event.button != 1 or self._vol_drag is None:
-            return False
-        frac = self._vol_frac_from_event(widget, event.x)
-        self._vol_drag = None
-        self._set_volume_level(frac)
-        return True
-
-    def _on_vol_scroll(self, _widget: Gtk.DrawingArea, event: Gdk.EventScroll) -> bool:
-        if self._volume is None:
-            return False
-        if event.direction == Gdk.ScrollDirection.UP:
-            delta = 1.0
-        elif event.direction == Gdk.ScrollDirection.DOWN:
-            delta = -1.0
+        if event.direction in (Gdk.ScrollDirection.DOWN, Gdk.ScrollDirection.RIGHT):
+            nxt = min(n_pages - 1, self._page + 1)
+        elif event.direction in (Gdk.ScrollDirection.UP, Gdk.ScrollDirection.LEFT):
+            nxt = max(0, self._page - 1)
         elif event.direction == Gdk.ScrollDirection.SMOOTH:
             ok, _dx, dy = event.get_scroll_deltas()
-            if not ok or dy == 0.0:
+            if not ok or abs(dy) < 0.2:
                 return False
-            delta = -dy
+            nxt = min(n_pages - 1, self._page + 1) if dy > 0 else max(0, self._page - 1)
         else:
             return False
-        self._set_volume_level(step_volume(self._volume[0], delta))
-        return True
-
-    def _on_toggle_mute(self, _button: Gtk.Button) -> None:
-        if self._volume is None:
-            return
-        level, muted = self._volume
-        new_muted = not muted
-        self._volume = (level, new_muted)
-        sink_id = self._sink_input_id
-        run_background(lambda: _apply_pactl_mute(new_muted, sink_id))
-        self._update_volume_widgets()
-
-    def _on_switch_player(self, _widget: Gtk.Widget, event: Gdk.EventButton) -> bool:
-        if event.button != 1:
-            return False
-        self._trigger_music_action(MusicAction.SWITCH)
-        return True
-
-    def _on_open_player_clicked(self, _button: Gtk.Button) -> None:
-        if self._snap is None:
-            return
-        player_name = self._snap.player_name
-        run_background(lambda: _raise_player(player_name))
-        if hasattr(self.app, "collapse"):
-            self.app.collapse()
-
-    def _on_toggle_pin_lyrics(self, _button: Gtk.Button) -> None:
-        new_state = not self._pin_closed_lyrics
-        if _save_config_bool("music", "pin_closed_lyrics", new_state):
-            self._pin_closed_lyrics = new_state
-            if hasattr(self.app, "reload_config"):
-                self.app.reload_config()
+        if nxt != self._page:
+            self._page = nxt
+            self._tiles_sig = None
             self._refresh_ui()
-
-    def _on_launch_app(self, _button: Gtk.Button, app_info: Gio.DesktopAppInfo) -> None:
-        try:
-            app_info.launch([], None)
-        except GLib.Error as exc:
-            logger.debug("could not launch %s: %s", app_info.get_name(), exc)
-            return
-        if hasattr(self.app, "collapse"):
-            self.app.collapse()
+        return True
