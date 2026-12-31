@@ -1,1 +1,1 @@
-"""Core utilities for Pillqube."""
+"""Core utilities for Pillqube.""" 
