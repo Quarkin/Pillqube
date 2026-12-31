@@ -1822,3 +1822,1046 @@ class ControlsPanel(BasePanel):
 
         detail_vbox.pack_start(detail_head, False, False, 0)
         detail_vbox.pack_start(detail_body, True, True, 0)
+        detail_vbox.pack_start(detail_foot, False, False, 0)
+        self._root_stack.add_named(detail_vbox, "detail")
+
+        self._root_stack.show_all()
+        self._root_stack.set_visible_child_name("loading")
+        self._apply_css()
+        return self._root_stack
+
+    def _build_subcard_header(
+        self,
+        title: str,
+        on_back: Callable[[Gtk.Button], None],
+    ) -> Gtk.Widget:
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        btn = Gtk.Button()
+        btn.set_relief(Gtk.ReliefStyle.NONE)
+        btn.set_focus_on_click(False)
+        btn.get_style_context().add_class("pq-ctl-back")
+        btn.set_image(Gtk.Image.new_from_icon_name("go-previous-symbolic", Gtk.IconSize.MENU))
+        btn.connect("clicked", on_back)
+        lbl = Gtk.Label(label=title)
+        lbl.get_style_context().add_class("pq-ctl-heading")
+        lbl.set_xalign(0.0)
+        row.pack_start(btn, False, False, 0)
+        row.pack_start(lbl, True, True, 0)
+        return row
+
+    # --- Panel lifecycle ---
+
+    def on_open(self) -> None:
+        super().on_open()
+        self._apply_css()
+        self._start_service()
+
+    def on_close(self) -> None:
+        super().on_close()
+        self._stop_service()
+        self._dragging = None
+        self._last_send_ms = None
+        self._outputs_open = False
+        self._apps_open = False
+        self._detail = None
+        self._pending = None
+        if self._widget is not None:
+            self._left_stack.set_visible_child_name("cards")
+
+    def on_event(self, event_name: str, payload: Any = None) -> None:
+        if event_name == "config_changed":
+            self._theme_sig = None
+            self._apply_css()
+
+    def shutdown(self) -> None:
+        self._stopped = True
+        self._stop_service()
+        if self._css_attached:
+            screen = Gdk.Screen.get_default()
+            if screen is not None:
+                Gtk.StyleContext.remove_provider_for_screen(screen, self._css_provider)
+            self._css_attached = False
+        super().shutdown()
+
+    # --- Background service thread (active only while tab is open) ---
+
+    def _start_service(self) -> None:
+        if self._service_thread is not None and self._service_thread.is_alive():
+            self._wake_event.set()
+            return
+        self._stop_event.clear()
+        self._wake_event.clear()
+        self._service_thread = threading.Thread(
+            target=self._service_loop,
+            name="pillqube-controls",
+            daemon=True,
+        )
+        self._service_thread.start()
+
+    def _stop_service(self) -> None:
+        self._stop_event.set()
+        self._wake_event.set()
+        thread = self._service_thread
+        self._service_thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=0.3)
+
+    def _next_gen(self) -> int:
+        with self._lock:
+            self._action_gen += 1
+            return self._action_gen
+
+    def _get_gen(self) -> int:
+        with self._lock:
+            return self._action_gen
+
+    def _dispatch_action(
+        self,
+        work: Callable[[], Optional[str]],
+    ) -> None:
+        gen = self._next_gen()
+
+        def _runner() -> Optional[str]:
+            try:
+                return work()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("controls action failed: %s", exc)
+                return None
+
+        def _done(err_msg: Optional[str], _exc: Optional[Exception]) -> None:
+            if self._stopped or not self._is_open:
+                return
+            if err_msg and self._state is not None and gen == self._get_gen():
+                self._state.error = err_msg
+                self._pending = None
+                self._refresh_ui()
+            if gen == self._get_gen():
+                # Short settle delay lets NetworkManager/BlueZ/PipeWire finish updating
+                GLib.timeout_add(int(SETTLE_DELAY_S * 1000), self._wake_after_action)
+
+        run_background(_runner, _done)
+
+    def _wake_after_action(self) -> bool:
+        if not self._stopped and self._is_open:
+            self._wake_event.set()
+        return False
+
+    def _service_loop(self) -> None:
+        while not self._stop_event.is_set():
+            with self._lock:
+                gen = self._action_gen
+                detail = self._detail
+                detail_opened = self._detail_opened_at
+                do_rescan = self._rescan_requested
+                self._rescan_requested = False
+                redshift_on = self._night_redshift_on
+                screen_idx = self._screen_index
+
+            volume, mic_muted, outputs, apps = _probe_audio()
+            battery = _probe_battery()
+            backlights = _probe_backlight_screens()
+            display_outputs, xrandr_screens, project_mode = _probe_xrandr_displays()
+            screens = backlights if backlights else xrandr_screens
+            if screens:
+                idx = screen_idx % len(screens)
+                cur_screen = screens[idx]
+                brightness: Optional[float] = cur_screen.level
+                screen_label: Optional[str] = cur_screen.label
+            else:
+                idx = 0
+                brightness = None
+                screen_label = None
+
+            wifi_on, wifi_name, wifi_iface, networks = _probe_wifi(
+                scan_list=(detail is DetailKind.WIFI),
+                rescan=do_rescan,
+            )
+            bt_on, bt_connected, bt_devices = _probe_bluetooth(
+                scan_devices=(detail is DetailKind.BLUETOOTH),
+            )
+            if wifi_on is None and bt_on is None:
+                airplane: Optional[bool] = None
+            else:
+                airplane = all(
+                    state is False for state in (wifi_on, bt_on) if state is not None
+                )
+            energy_saver = _probe_energy_saver()
+            night_light = _probe_night_light(redshift_on)
+            access = _probe_access()
+
+            list_ready = detail not in (DetailKind.WIFI, DetailKind.BLUETOOTH) or (
+                (detail is DetailKind.WIFI and (wifi_on is not True or networks or not do_rescan))
+                or (detail is DetailKind.BLUETOOTH and (bt_on is not True or bool(bt_devices) or (time.monotonic() - detail_opened) >= 1.0))
+            )
+            list_slow = (
+                detail is DetailKind.BLUETOOTH
+                and bt_on is True
+                and not bt_devices
+                and (time.monotonic() - detail_opened) >= BT_SLOW_SECONDS
+            )
+
+            fresh = ControlsState(
+                gen=gen,
+                volume=volume,
+                mic_muted=mic_muted,
+                outputs=outputs,
+                apps=apps,
+                brightness=brightness,
+                screen_label=screen_label,
+                screen_index=idx,
+                screens=screens,
+                battery=battery,
+                wifi=wifi_on,
+                wifi_name=wifi_name,
+                wifi_iface=wifi_iface,
+                networks=networks,
+                bluetooth=bt_on,
+                bt_connected=bt_connected,
+                bt_devices=bt_devices,
+                airplane=airplane,
+                energy_saver=energy_saver,
+                night_light=night_light,
+                hotspot=None,
+                nearby=None,
+                live_captions=None,
+                access=access,
+                project=project_mode,
+                display_outputs=display_outputs,
+                list_ready=list_ready,
+                list_slow=list_slow,
+                error=None,
+            )
+
+            if self._stop_event.is_set():
+                return
+            GLib.idle_add(self._deliver_state, fresh)
+            self._wake_event.wait(timeout=POLL_INTERVAL_S)
+            self._wake_event.clear()
+
+    def _deliver_state(self, incoming: ControlsState) -> bool:
+        if self._stopped or not self._is_open:
+            return False
+        if incoming.gen < self._get_gen():
+            return False
+        self._pending = None
+        self._state = merged(incoming, self._dragging)
+        self._screen_index = self._state.screen_index
+        self._refresh_ui()
+        return False
+
+    # --- UI updates ---
+
+    def _refresh_ui(self) -> None:
+        if self._widget is None:
+            return
+        self._theme_sig = None
+        self._apply_css()
+        st = self._state
+        if st is None:
+            self._root_stack.set_visible_child_name("loading")
+            return
+
+        if self._detail is not None:
+            self._root_stack.set_visible_child_name("detail")
+            self._update_detail(st, self._detail)
+            return
+
+        self._root_stack.set_visible_child_name("main")
+        self._update_volume_card(st)
+        self._update_brightness_card(st)
+        self._update_footer(st)
+
+        if self._apps_open:
+            self._left_stack.set_visible_child_name("apps")
+            self._update_apps_list(st)
+        elif self._outputs_open:
+            self._left_stack.set_visible_child_name("outputs")
+            self._update_outputs_list(st)
+        else:
+            self._left_stack.set_visible_child_name("cards")
+
+        self._update_tiles(st)
+
+    def _update_volume_card(self, st: ControlsState) -> None:
+        self._updating_ui = True
+        try:
+            has = st.volume is not None
+            level, muted = st.volume if st.volume is not None else (0.0, False)
+            self._vol_mute_btn.set_sensitive(has)
+            self._vol_scale.set_sensitive(has)
+            self._vol_mute_icon.set_from_icon_name(
+                volume_icon_name(level, muted), Gtk.IconSize.MENU
+            )
+            mute_ctx = self._vol_mute_btn.get_style_context()
+            if muted:
+                mute_ctx.remove_class("pq-ctl-round-btn")
+                mute_ctx.add_class("pq-ctl-round-muted")
+            else:
+                mute_ctx.remove_class("pq-ctl-round-muted")
+                mute_ctx.add_class("pq-ctl-round-btn")
+
+            scale_ctx = self._vol_scale.get_style_context()
+            if muted or not has:
+                scale_ctx.add_class("pq-ctl-muted")
+            else:
+                scale_ctx.remove_class("pq-ctl-muted")
+
+            if has:
+                self._vol_pct.set_text(_format_percent(level))
+                self._vol_pct.show()
+                if self._dragging is None or self._dragging[0].kind is not SliderKind.VOLUME:
+                    self._vol_scale.set_value(level)
+            else:
+                self._vol_pct.hide()
+                self._vol_scale.set_value(0.0)
+
+            active_out = next((o.name for o in st.outputs if o.default), "No output device")
+            self._output_chip_lbl.set_text(active_out)
+            multi = len(st.outputs) > 1
+            self._output_chip_btn.set_sensitive(multi)
+            self._output_chevron.set_visible(multi)
+        finally:
+            self._updating_ui = False
+
+    def _update_brightness_card(self, st: ControlsState) -> None:
+        self._updating_ui = True
+        try:
+            has = st.brightness is not None
+            multi_screens = len(st.screens) > 1 and st.screen_label is not None
+            if multi_screens:
+                self._br_pct_top.hide()
+                self._screen_chip_btn.set_label(st.screen_label or "Screen")
+                self._screen_chip_btn.show()
+            else:
+                self._screen_chip_btn.hide()
+                if has and st.brightness is not None:
+                    self._br_pct_top.set_text(_format_percent(st.brightness))
+                    self._br_pct_top.show()
+                else:
+                    self._br_pct_top.hide()
+
+            if has and st.brightness is not None:
+                self._br_na_lbl.hide()
+                self._br_row.show()
+                if multi_screens:
+                    self._br_pct_row.set_text(_format_percent(st.brightness))
+                    self._br_pct_row.show()
+                else:
+                    self._br_pct_row.hide()
+                if self._dragging is None or self._dragging[0].kind is not SliderKind.BRIGHTNESS:
+                    self._br_scale.set_value(st.brightness)
+            else:
+                self._br_row.hide()
+                self._br_na_lbl.show()
+        finally:
+            self._updating_ui = False
+
+    def _update_footer(self, st: ControlsState) -> None:
+        if st.battery is not None:
+            pct, charging = st.battery
+            self._bat_icon.set_from_icon_name(
+                battery_icon_name(pct, charging), Gtk.IconSize.MENU
+            )
+            self._bat_lbl.set_text(f"{pct}%")
+            self._bat_box.show()
+        else:
+            self._bat_box.hide()
+
+        if st.error:
+            self._footer_err.set_text(st.error)
+            self._footer_err.show()
+        else:
+            self._footer_err.hide()
+
+    def _update_outputs_list(self, st: ControlsState) -> None:
+        sig = tuple((o.id, o.name, o.default) for o in st.outputs)
+        if sig == self._outputs_sig:
+            return
+        self._outputs_sig = sig
+        for child in self._outputs_box.get_children():
+            self._outputs_box.remove(child)
+        for out in st.outputs:
+            btn = Gtk.Button()
+            btn.set_relief(Gtk.ReliefStyle.NONE)
+            btn.set_focus_on_click(False)
+            ctx = btn.get_style_context()
+            ctx.add_class("pq-ctl-out-btn")
+            if out.default:
+                ctx.add_class("pq-ctl-out-sel")
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            lbl = Gtk.Label(label=out.name)
+            lbl.set_xalign(0.0)
+            lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            lbl.set_hexpand(True)
+            row.pack_start(lbl, True, True, 0)
+            if out.default:
+                row.pack_end(
+                    Gtk.Image.new_from_icon_name("object-select-symbolic", Gtk.IconSize.MENU),
+                    False,
+                    False,
+                    0,
+                )
+            btn.add(row)
+            btn.connect("clicked", self._on_pick_output, out.id)
+            self._outputs_box.pack_start(btn, False, False, 0)
+        self._outputs_box.show_all()
+
+    def _update_apps_list(self, st: ControlsState) -> None:
+        if not st.apps:
+            self._apps_sig = ()
+            for child in self._apps_list_box.get_children():
+                self._apps_list_box.remove(child)
+            self._app_scales.clear()
+            self._apps_empty_lbl.show()
+            return
+
+        self._apps_empty_lbl.hide()
+        struct_sig = tuple((a.key, a.name, a.muted) for a in st.apps)
+        if struct_sig != self._apps_sig:
+            self._apps_sig = struct_sig
+            for child in self._apps_list_box.get_children():
+                self._apps_list_box.remove(child)
+            self._app_scales.clear()
+            for idx, app in enumerate(st.apps):
+                box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                lbl = Gtk.Label(label=app.name)
+                lbl.get_style_context().add_class("pq-ctl-sub")
+                lbl.set_xalign(0.0)
+                lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+                mute_btn = Gtk.Button()
+                mute_btn.set_relief(Gtk.ReliefStyle.NONE)
+                mute_btn.set_focus_on_click(False)
+                mute_btn.get_style_context().add_class("pq-ctl-icon-btn")
+                mute_btn.set_image(
+                    Gtk.Image.new_from_icon_name(
+                        volume_icon_name(app.level, app.muted), Gtk.IconSize.MENU
+                    )
+                )
+                mute_btn.connect("clicked", self._on_app_mute, idx)
+                scale = self._make_slider(SliderRef(SliderKind.APP, idx))
+                if app.muted:
+                    scale.get_style_context().add_class("pq-ctl-muted")
+                self._app_scales[idx] = scale
+                row.pack_start(mute_btn, False, False, 0)
+                row.pack_start(scale, True, True, 0)
+                box.pack_start(lbl, False, False, 0)
+                box.pack_start(row, False, False, 0)
+                self._apps_list_box.pack_start(box, False, False, 0)
+            self._apps_list_box.show_all()
+
+        self._updating_ui = True
+        try:
+            for idx, app in enumerate(st.apps):
+                scale = self._app_scales.get(idx)
+                if scale is None:
+                    continue
+                if self._dragging is not None and self._dragging[0] == SliderRef(SliderKind.APP, idx):
+                    continue
+                scale.set_value(app.level)
+        finally:
+            self._updating_ui = False
+
+    def _update_tiles(self, st: ControlsState) -> None:
+        tiles = build_tiles(st)
+        sig = tuple((t.id, t.icon_name, t.label, t.suffix, t.state, t.kind) for t in tiles)
+        if sig == self._tiles_sig:
+            return
+        self._tiles_sig = sig
+
+        for child in self._tile_stack.get_children():
+            self._tile_stack.remove(child)
+        for child in self._dots_box.get_children():
+            self._dots_box.remove(child)
+
+        n_pages = max(1, (len(tiles) + TILES_PER_PAGE - 1) // TILES_PER_PAGE)
+        self._page = max(0, min(self._page, n_pages - 1))
+
+        for p_idx in range(n_pages):
+            grid = Gtk.Grid()
+            grid.set_column_spacing(8)
+            grid.set_row_spacing(8)
+            grid.set_column_homogeneous(True)
+            grid.set_valign(Gtk.Align.CENTER)
+            chunk = tiles[p_idx * TILES_PER_PAGE : (p_idx + 1) * TILES_PER_PAGE]
+            for pos, spec in enumerate(chunk):
+                cell = self._build_tile_widget(spec)
+                grid.attach(cell, pos % 3, pos // 3, 1, 1)
+            self._tile_stack.add_named(grid, f"page-{p_idx}")
+
+        if n_pages > 1:
+            for p_idx in range(n_pages):
+                dot = Gtk.Button()
+                dot.set_relief(Gtk.ReliefStyle.NONE)
+                dot.set_focus_on_click(False)
+                dot.get_style_context().add_class("pq-ctl-dot")
+                if p_idx == self._page:
+                    dot.get_style_context().add_class("pq-ctl-dot-on")
+                dot.connect("clicked", self._on_pick_page, p_idx)
+                self._dots_box.pack_start(dot, False, False, 0)
+
+        self._tile_stack.show_all()
+        self._dots_box.show_all()
+        self._tile_stack.set_visible_child_name(f"page-{self._page}")
+
+    def _build_tile_widget(self, spec: TileSpec) -> Gtk.Widget:
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        btn_wrap = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        wrap_ctx = btn_wrap.get_style_context()
+        if spec.state is TileState.ON:
+            wrap_ctx.add_class("pq-ctl-tile-on")
+        elif spec.state is TileState.MISSING:
+            wrap_ctx.add_class("pq-ctl-tile-missing")
+        else:
+            wrap_ctx.add_class("pq-ctl-tile")
+
+        live = spec.state is not TileState.MISSING
+        if spec.kind is TileKind.SPLIT:
+            left_btn = Gtk.Button()
+            left_btn.set_relief(Gtk.ReliefStyle.NONE)
+            left_btn.set_focus_on_click(False)
+            left_btn.set_hexpand(True)
+            left_btn.set_sensitive(live)
+            left_btn.set_image(Gtk.Image.new_from_icon_name(spec.icon_name, Gtk.IconSize.MENU))
+            left_btn.connect("clicked", self._on_tile_toggle, spec.id)
+
+            sep = Gtk.Box()
+            sep.get_style_context().add_class("pq-ctl-split-sep")
+
+            right_btn = Gtk.Button()
+            right_btn.set_relief(Gtk.ReliefStyle.NONE)
+            right_btn.set_focus_on_click(False)
+            right_btn.set_sensitive(live)
+            right_btn.set_image(Gtk.Image.new_from_icon_name("pan-end-symbolic", Gtk.IconSize.MENU))
+            right_btn.connect("clicked", self._on_tile_more, spec.id)
+
+            btn_wrap.pack_start(left_btn, True, True, 0)
+            btn_wrap.pack_start(sep, False, False, 0)
+            btn_wrap.pack_start(right_btn, False, False, 0)
+        elif spec.kind is TileKind.OPEN:
+            btn = Gtk.Button()
+            btn.set_relief(Gtk.ReliefStyle.NONE)
+            btn.set_focus_on_click(False)
+            btn.set_hexpand(True)
+            btn.set_sensitive(live)
+            inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+            inner.set_halign(Gtk.Align.CENTER)
+            inner.pack_start(
+                Gtk.Image.new_from_icon_name(spec.icon_name, Gtk.IconSize.MENU),
+                False,
+                False,
+                0,
+            )
+            inner.pack_start(
+                Gtk.Image.new_from_icon_name("pan-end-symbolic", Gtk.IconSize.MENU),
+                False,
+                False,
+                0,
+            )
+            btn.add(inner)
+            btn.connect("clicked", self._on_tile_more, spec.id)
+            btn_wrap.pack_start(btn, True, True, 0)
+        else:
+            btn = Gtk.Button()
+            btn.set_relief(Gtk.ReliefStyle.NONE)
+            btn.set_focus_on_click(False)
+            btn.set_hexpand(True)
+            btn.set_sensitive(live)
+            btn.set_image(Gtk.Image.new_from_icon_name(spec.icon_name, Gtk.IconSize.MENU))
+            btn.connect("clicked", self._on_tile_toggle, spec.id)
+            btn_wrap.pack_start(btn, True, True, 0)
+
+        lbl_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        lbl_row.set_halign(Gtk.Align.CENTER)
+        name_lbl = Gtk.Label(label=spec.label)
+        name_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        name_lbl.set_max_width_chars(12 if spec.suffix else 15)
+        name_lbl.get_style_context().add_class(
+            "pq-ctl-tile-lbl" if live else "pq-ctl-tile-lbl-dim"
+        )
+        lbl_row.pack_start(name_lbl, False, False, 0)
+        if spec.suffix:
+            suf_lbl = Gtk.Label(label=spec.suffix)
+            suf_lbl.get_style_context().add_class(
+                "pq-ctl-tile-lbl" if live else "pq-ctl-tile-lbl-dim"
+            )
+            lbl_row.pack_start(suf_lbl, False, False, 0)
+
+        col.pack_start(btn_wrap, False, False, 0)
+        col.pack_start(lbl_row, False, False, 0)
+        return col
+
+    def _update_detail(self, st: ControlsState, kind: DetailKind) -> None:
+        self._detail_title.set_text(_detail_title(kind))
+        link_text, _ = _detail_settings_link(kind)
+        self._detail_link_btn.set_label(link_text)
+        self._detail_rescan_btn.set_visible(kind in (DetailKind.WIFI, DetailKind.BLUETOOTH))
+
+        if st.error:
+            self._detail_err_lbl.set_text(st.error)
+            self._detail_err_lbl.show()
+        else:
+            self._detail_err_lbl.hide()
+
+        radio_val: Optional[bool] = None
+        if kind is DetailKind.WIFI:
+            radio_val = st.wifi
+        elif kind is DetailKind.BLUETOOTH:
+            radio_val = st.bluetooth
+        self._updating_ui = True
+        try:
+            if radio_val is not None:
+                self._detail_radio_sw.set_active(radio_val)
+                self._detail_radio_sw.set_state(radio_val)
+                self._detail_radio_sw.show()
+            else:
+                self._detail_radio_sw.hide()
+        finally:
+            self._updating_ui = False
+
+        rows = self._build_detail_rows(kind, st)
+        if not rows:
+            self._detail_sig = None
+            for child in self._detail_rows_box.get_children():
+                self._detail_rows_box.remove(child)
+            self._detail_scroll.hide()
+            self._detail_empty_lbl.set_text(_detail_empty_text(kind, st))
+            self._detail_empty_lbl.show()
+            return
+
+        self._detail_empty_lbl.hide()
+        self._detail_scroll.show()
+        sig = (kind, self._pending, tuple(rows))
+        if sig == self._detail_sig:
+            return
+        self._detail_sig = sig
+
+        for child in self._detail_rows_box.get_children():
+            self._detail_rows_box.remove(child)
+
+        for icon_name, title, sub, selected, ctrl_kind, ctrl_val, callback in rows:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            row.get_style_context().add_class(
+                "pq-ctl-row-sel" if selected else "pq-ctl-row"
+            )
+            row.pack_start(
+                Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.MENU),
+                False,
+                False,
+                0,
+            )
+            text_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            text_col.set_valign(Gtk.Align.CENTER)
+            t_lbl = Gtk.Label(label=title)
+            t_lbl.set_xalign(0.0)
+            t_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            t_lbl.get_style_context().add_class("pq-ctl-heading")
+            text_col.pack_start(t_lbl, False, False, 0)
+            if sub:
+                s_lbl = Gtk.Label(label=sub)
+                s_lbl.set_xalign(0.0)
+                s_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                s_lbl.get_style_context().add_class("pq-ctl-sub")
+                text_col.pack_start(s_lbl, False, False, 0)
+            row.pack_start(text_col, True, True, 0)
+
+            if ctrl_kind == "button" and callback is not None:
+                btn = Gtk.Button(label=str(ctrl_val))
+                btn.set_relief(Gtk.ReliefStyle.NONE)
+                btn.set_focus_on_click(False)
+                btn.get_style_context().add_class("pq-ctl-row-btn")
+                btn.connect("clicked", lambda _b, cb=callback: cb())
+                row.pack_end(btn, False, False, 0)
+            elif ctrl_kind == "switch" and callback is not None:
+                sw = Gtk.Switch()
+                sw.set_active(bool(ctrl_val))
+                sw.set_valign(Gtk.Align.CENTER)
+                sw.set_can_focus(False)
+                sw.connect(
+                    "state-set",
+                    lambda _s, active, cb=callback: (cb(active), False)[1],
+                )
+                row.pack_end(sw, False, False, 0)
+            elif ctrl_kind == "pick" and callback is not None:
+                if selected:
+                    row.pack_end(
+                        Gtk.Image.new_from_icon_name(
+                            "object-select-symbolic", Gtk.IconSize.MENU
+                        ),
+                        False,
+                        False,
+                        0,
+                    )
+                btn = Gtk.Button()
+                btn.set_relief(Gtk.ReliefStyle.NONE)
+                btn.set_focus_on_click(False)
+                btn.add(row)
+                btn.connect("clicked", lambda _b, cb=callback: cb())
+                self._detail_rows_box.pack_start(btn, False, False, 0)
+                continue
+
+            self._detail_rows_box.pack_start(row, False, False, 0)
+
+        self._detail_rows_box.show_all()
+
+    def _build_detail_rows(
+        self,
+        kind: DetailKind,
+        st: ControlsState,
+    ) -> list[tuple[str, str, Optional[str], bool, str, Any, Optional[Callable[..., None]]]]:
+        rows: list[
+            tuple[str, str, Optional[str], bool, str, Any, Optional[Callable[..., None]]]
+        ] = []
+        if kind is DetailKind.WIFI:
+            for net in st.networks:
+                if self._pending == net.ssid:
+                    sub = "Working on it…"
+                elif net.connected and net.secure:
+                    sub = "Connected, secured"
+                elif net.connected:
+                    sub = "Connected"
+                elif net.secure:
+                    sub = "Secured"
+                else:
+                    sub = "Open network"
+                label = "Disconnect" if net.connected else "Connect"
+                rows.append(
+                    (
+                        wifi_icon_name(net.bars, net.secure),
+                        net.ssid,
+                        sub,
+                        net.connected,
+                        "button",
+                        label,
+                        lambda n=net: self._on_wifi_row(n),
+                    )
+                )
+        elif kind is DetailKind.BLUETOOTH:
+            for dev in st.bt_devices:
+                if self._pending == dev.address:
+                    sub = "Working on it…"
+                elif dev.connected and dev.battery is not None:
+                    sub = f"Connected · {dev.battery}%"
+                elif dev.connected:
+                    sub = "Connected"
+                else:
+                    sub = "Paired"
+                icon = "audio-headphones-symbolic" if dev.audio else "bluetooth-symbolic"
+                if dev.audio:
+                    label = "Disconnect" if dev.connected else "Connect"
+                    cb: Optional[Callable[..., None]] = lambda d=dev: self._on_bt_row(d)
+                    ctrl = "button"
+                else:
+                    label = ""
+                    cb = None
+                    ctrl = "none"
+                rows.append((icon, dev.name, sub, dev.connected, ctrl, label, cb))
+        elif kind is DetailKind.ACCESSIBILITY:
+            items: tuple[tuple[AccessItem, str, str, Optional[bool]], ...] = (
+                (AccessItem.MAGNIFIER, "zoom-in-symbolic", "Magnifier", st.access.magnifier),
+                (AccessItem.SCREEN_READER, "audio-speakers-symbolic", "Screen reader", st.access.screen_reader),
+                (AccessItem.STICKY_KEYS, "input-keyboard-symbolic", "Sticky keys", st.access.sticky_keys),
+                (AccessItem.SLOW_KEYS, "input-keyboard-symbolic", "Slow keys", st.access.slow_keys),
+                (AccessItem.BOUNCE_KEYS, "input-keyboard-symbolic", "Bounce keys", st.access.bounce_keys),
+            )
+            for item, icon, title, val in items:
+                if val is None:
+                    continue
+                rows.append(
+                    (
+                        icon,
+                        title,
+                        None,
+                        False,
+                        "switch",
+                        val,
+                        lambda active, it=item: self._on_access_row(it, active),
+                    )
+                )
+        elif kind is DetailKind.PROJECT and len(st.display_outputs) >= 2:
+            for mode in ProjectMode:
+                rows.append(
+                    (
+                        "video-display-symbolic",
+                        mode.label,
+                        None,
+                        st.project is mode,
+                        "pick",
+                        None,
+                        lambda m=mode: self._on_project_row(m),
+                    )
+                )
+        return rows
+
+    # --- UI callbacks ---
+
+    def _on_slider_press(self, _widget: Gtk.Widget, _event: Any, ref: SliderRef) -> bool:
+        val = self._current_slider_value(ref)
+        self._dragging = (ref, val)
+        return False
+
+    def _on_slider_release(self, widget: Gtk.Scale, _event: Any, ref: SliderRef) -> bool:
+        val = _clamp(widget.get_value(), 0.0, 1.0)
+        self._dragging = None
+        self._apply_slider(ref, val, done=True)
+        return False
+
+    def _on_slider_changed(self, widget: Gtk.Scale, ref: SliderRef) -> None:
+        if self._updating_ui:
+            return
+        val = _clamp(widget.get_value(), 0.0, 1.0)
+        is_dragging = self._dragging is not None and self._dragging[0] == ref
+        if is_dragging:
+            self._dragging = (ref, val)
+        self._apply_slider(ref, val, done=(not is_dragging))
+
+    def _current_slider_value(self, ref: SliderRef) -> float:
+        st = self._state
+        if st is None:
+            return 0.0
+        if ref.kind is SliderKind.VOLUME and st.volume is not None:
+            return st.volume[0]
+        if ref.kind is SliderKind.BRIGHTNESS and st.brightness is not None:
+            return st.brightness
+        if ref.kind is SliderKind.APP and 0 <= ref.app_index < len(st.apps):
+            return st.apps[ref.app_index].level
+        return 0.0
+
+    def _apply_slider(self, ref: SliderRef, value: float, *, done: bool) -> None:
+        st = self._state
+        if st is None:
+            return
+        work: Optional[Callable[[], Optional[str]]] = None
+        if ref.kind is SliderKind.VOLUME and st.volume is not None:
+            muted = st.volume[1] and value <= 0.0
+            st.volume = (value, muted)
+            self._vol_pct.set_text(_format_percent(value))
+            self._vol_mute_icon.set_from_icon_name(
+                volume_icon_name(value, muted), Gtk.IconSize.MENU
+            )
+            work = lambda v=value: (_set_volume(v), None)[1]
+        elif ref.kind is SliderKind.BRIGHTNESS and st.screens:
+            idx = self._screen_index % len(st.screens)
+            screen = st.screens[idx]
+            st.brightness = value
+            st.screens[idx] = replace(screen, level=value)
+            txt = _format_percent(value)
+            self._br_pct_top.set_text(txt)
+            self._br_pct_row.set_text(txt)
+            work = lambda sc=screen, v=value: (_set_brightness(sc, v), None)[1]
+        elif ref.kind is SliderKind.APP and 0 <= ref.app_index < len(st.apps):
+            app = st.apps[ref.app_index]
+            st.apps[ref.app_index] = replace(
+                app,
+                level=value,
+                muted=(app.muted and value <= 0.0),
+            )
+            work = lambda key=app.key, v=value: (_set_app_volume(key, v), None)[1]
+
+        if work is None:
+            return
+        now = _now_ms()
+        if should_send(self._last_send_ms, now, done):
+            self._last_send_ms = None if done else now
+            self._dispatch_action(work)
+
+    def _on_speaker_mute(self, _button: Gtk.Button) -> None:
+        st = self._state
+        if st is None or st.volume is None:
+            return
+        level, muted = st.volume
+        new_muted = not muted
+        st.volume = (level, new_muted)
+        self._dispatch_action(lambda m=new_muted: (_set_speaker_mute(m), None)[1])
+        self._refresh_ui()
+
+    def _on_toggle_outputs(self, _button: Gtk.Button) -> None:
+        self._outputs_open = not self._outputs_open
+        self._apps_open = False
+        self._outputs_sig = None
+        self._refresh_ui()
+
+    def _on_pick_output(self, _button: Gtk.Button, sink_id: str) -> None:
+        self._outputs_open = False
+        if self._state is not None:
+            self._state.outputs = [
+                replace(o, default=(o.id == sink_id)) for o in self._state.outputs
+            ]
+        self._dispatch_action(lambda sid=sink_id: (_set_output_device(sid), None)[1])
+        self._refresh_ui()
+
+    def _on_toggle_apps(self, _button: Gtk.Button) -> None:
+        self._apps_open = not self._apps_open
+        self._outputs_open = False
+        self._apps_sig = None
+        self._refresh_ui()
+
+    def _on_app_mute(self, _button: Gtk.Button, index: int) -> None:
+        st = self._state
+        if st is None or not (0 <= index < len(st.apps)):
+            return
+        app = st.apps[index]
+        new_muted = not app.muted
+        st.apps[index] = replace(app, muted=new_muted)
+        self._dispatch_action(lambda k=app.key, m=new_muted: (_set_app_mute(k, m), None)[1])
+        self._refresh_ui()
+
+    def _on_switch_screen(self, _button: Gtk.Button) -> None:
+        st = self._state
+        if st is None or len(st.screens) <= 1:
+            return
+        self._screen_index = (self._screen_index + 1) % len(st.screens)
+        st.screen_index = self._screen_index
+        chosen = st.screens[self._screen_index]
+        st.brightness = chosen.level
+        st.screen_label = chosen.label
+        self._refresh_ui()
+
+    def _on_tile_toggle(self, _button: Gtk.Button, tile_id: TileId) -> None:
+        st = self._state
+        if st is None:
+            return
+        if tile_id is TileId.WIFI and st.wifi is not None:
+            nxt = not st.wifi
+            st.wifi = nxt
+            self._dispatch_action(lambda v=nxt: (_set_wifi(v), None)[1])
+        elif tile_id is TileId.BLUETOOTH and st.bluetooth is not None:
+            nxt = not st.bluetooth
+            st.bluetooth = nxt
+            self._dispatch_action(lambda v=nxt: (_set_bluetooth(v), None)[1])
+        elif tile_id is TileId.AIRPLANE and st.airplane is not None:
+            nxt = not st.airplane
+            st.airplane = nxt
+            self._dispatch_action(lambda v=nxt: (_set_airplane(v), None)[1])
+        elif tile_id is TileId.ENERGY_SAVER and st.energy_saver is not None:
+            nxt = not st.energy_saver
+            st.energy_saver = nxt
+            self._dispatch_action(lambda v=nxt: (_set_energy_saver(v), None)[1])
+        elif tile_id is TileId.NIGHT_LIGHT and st.night_light is not None:
+            nxt = not st.night_light
+            st.night_light = nxt
+            with self._lock:
+                self._night_redshift_on = nxt
+            self._dispatch_action(lambda v=nxt: (_set_night_light(v), None)[1])
+        elif tile_id is TileId.MIC and st.mic_muted is not None:
+            nxt_muted = not st.mic_muted
+            st.mic_muted = nxt_muted
+            self._dispatch_action(lambda m=nxt_muted: (_set_mic_mute(m), None)[1])
+        self._refresh_ui()
+
+    def _on_tile_more(self, _button: Gtk.Button, tile_id: TileId) -> None:
+        kind = detail_kind_of(tile_id)
+        if kind is None:
+            return
+        with self._lock:
+            self._detail = kind
+            self._detail_opened_at = time.monotonic()
+            self._rescan_requested = (kind is DetailKind.WIFI)
+        self._detail_sig = None
+        self._pending = None
+        self._refresh_ui()
+        self._wake_event.set()
+
+    def _on_detail_back(self, _button: Gtk.Button) -> None:
+        with self._lock:
+            self._detail = None
+            self._rescan_requested = False
+        self._detail_sig = None
+        self._pending = None
+        self._refresh_ui()
+        self._wake_event.set()
+
+    def _on_detail_rescan(self, _button: Gtk.Button) -> None:
+        with self._lock:
+            self._rescan_requested = True
+            self._detail_opened_at = time.monotonic()
+        if self._state is not None:
+            self._state.list_ready = False
+            self._state.list_slow = False
+            self._state.error = None
+        self._refresh_ui()
+        self._wake_event.set()
+
+    def _on_detail_radio_switch(self, _switch: Gtk.Switch, active: bool) -> bool:
+        if self._updating_ui or self._state is None:
+            return False
+        if self._detail is DetailKind.WIFI:
+            self._state.wifi = active
+            self._dispatch_action(lambda v=active: (_set_wifi(v), None)[1])
+        elif self._detail is DetailKind.BLUETOOTH:
+            self._state.bluetooth = active
+            self._dispatch_action(lambda v=active: (_set_bluetooth(v), None)[1])
+        return False
+
+    def _on_detail_more_settings(self, _button: Gtk.Button) -> None:
+        if self._detail is None:
+            return
+        _, page = _detail_settings_link(self._detail)
+        _open_system_settings(page)
+        if hasattr(self.app, "collapse"):
+            self.app.collapse()
+
+    def _on_open_settings(self, _button: Gtk.Button) -> None:
+        _open_system_settings("")
+        if hasattr(self.app, "collapse"):
+            self.app.collapse()
+
+    def _on_wifi_row(self, net: WifiNet) -> None:
+        self._pending = net.ssid
+        if self._state is not None:
+            self._state.error = None
+        if net.connected:
+            iface = net.iface or (self._state.wifi_iface if self._state else "") or ""
+            self._dispatch_action(lambda i=iface: (_disconnect_wifi(i), None)[1])
+        else:
+            self._dispatch_action(lambda s=net.ssid: _connect_wifi(s))
+        self._refresh_ui()
+
+    def _on_bt_row(self, dev: BtDevice) -> None:
+        self._pending = dev.address
+        if self._state is not None:
+            self._state.error = None
+        want = not dev.connected
+        self._dispatch_action(lambda addr=dev.address, c=want: _set_bt_connection(addr, c))
+        self._refresh_ui()
+
+    def _on_access_row(self, item: AccessItem, active: bool) -> None:
+        if self._state is not None:
+            self._state.access = replace(self._state.access, **{item.value: active})
+        self._dispatch_action(lambda it=item, v=active: (_set_access_item(it, v), None)[1])
+
+    def _on_project_row(self, mode: ProjectMode) -> None:
+        if self._state is None:
+            return
+        outputs = list(self._state.display_outputs)
+        self._state.project = mode
+        self._dispatch_action(lambda m=mode, out=outputs: (_apply_project_mode(m, out), None)[1])
+        self._refresh_ui()
+
+    def _on_pick_page(self, _button: Gtk.Button, page_idx: int) -> None:
+        self._page = page_idx
+        self._tiles_sig = None
+        self._refresh_ui()
+
+    def _on_tiles_scroll(self, _widget: Gtk.Widget, event: Gdk.EventScroll) -> bool:
+        if self._state is None:
+            return False
+        n_pages = max(1, (len(build_tiles(self._state)) + TILES_PER_PAGE - 1) // TILES_PER_PAGE)
+        if n_pages <= 1:
+            return False
+        if event.direction in (Gdk.ScrollDirection.DOWN, Gdk.ScrollDirection.RIGHT):
+            nxt = min(n_pages - 1, self._page + 1)
+        elif event.direction in (Gdk.ScrollDirection.UP, Gdk.ScrollDirection.LEFT):
+            nxt = max(0, self._page - 1)
+        elif event.direction == Gdk.ScrollDirection.SMOOTH:
+            ok, _dx, dy = event.get_scroll_deltas()
+            if not ok or abs(dy) < 0.2:
+                return False
+            nxt = min(n_pages - 1, self._page + 1) if dy > 0 else max(0, self._page - 1)
+        else:
+            return False
+        if nxt != self._page:
+            self._page = nxt
+            self._tiles_sig = None
+            self._refresh_ui()
+        return True
