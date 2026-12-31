@@ -1,4 +1,5 @@
 # Pillqube
+
 Your desktop, in a nutshell.
 
 A lightweight, native Linux Dynamic-Island-style floating pill and desktop companion built with **Python 3** and **GTK 3** for **Linux Mint Cinnamon (X11)**.
@@ -30,6 +31,7 @@ sudo apt update && sudo apt install -y \
 
 ```text
 .
+├── LICENSE
 ├── README.md
 ├── main.py                  # (upcoming) GTK app entry point & floating pill shell
 └── pillqube/
@@ -46,7 +48,7 @@ sudo apt update && sudo apt install -y \
 
 ## Configuration & Data Storage
 
-PILLQUBE follows standard Linux XDG directories:
+Pillqube follows standard Linux XDG directories:
 
 | Purpose | Default Path | Environment Override |
 | :--- | :--- | :--- |
@@ -73,4 +75,4 @@ python3 main.py
 
 ## License
 
-Add your preferred `LICENSE` file to the root of this repository before distributing PILLQUBE publicly.
+Licensed under the [MIT License](LICENSE).
