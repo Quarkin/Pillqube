@@ -1299,11 +1299,10 @@ def parse(text: str) -> Config:
     cfg.ensure_builtin_themes()
 
     if cfg.general.system_accent:
-        sys_accent = _get_system_accent()
-        if sys_accent is not None:
-            for name, theme in list(cfg.themes.items()):
-                if name not in explicit_accent_themes:
-                    cfg.themes[name] = theme.with_accent(sys_accent)
+        from pillqube.core import accent
+
+        explicit_themes = set(raw.get("themes", ()))
+        accent.apply(cfg, explicit_themes, explicit_accent_themes)
 
     if cfg.island.opacity is not None:
         cfg.themes = {
