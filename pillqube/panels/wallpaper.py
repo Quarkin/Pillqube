@@ -1721,3 +1721,4 @@ class WallPanel(BasePanel):
         limit = max(0.0, adj.get_upper() - adj.get_page_size())
         adj.set_value(max(0.0, min(limit, adj.get_value() + delta)))
         return True
+ 
