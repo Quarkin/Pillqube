@@ -1,4 +1,4 @@
-"""Entry point for Pillqube: registers all 15 island panels and launches GTK 3."""
+"""Entry point for Pillqube: registers all 15 panels, Batch 1 platform hooks, and launches GTK 3."""
 
 from __future__ import annotations
 
@@ -19,11 +19,12 @@ import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-from gi.repository import Gtk
+from gi.repository import GLib, Gtk
 
 from pillqube.app import register_panel_factory, run as run_app
 from pillqube.core.constants import APP_NAME, DATA_DIR, PanelId, ensure_dirs
 from pillqube.panels.base import BasePanel
+from pillqube.platform.manager import PlatformManager
 
 logger = logging.getLogger(__name__)
 
@@ -79,8 +80,10 @@ def _make_lazy_factory(
     panel_id: PanelId,
     module_name: str,
     class_name: str,
+    platform_mgr: PlatformManager,
 ) -> Callable[[Any], BasePanel]:
     def _factory(app_ctx: Any) -> BasePanel:
+        platform_mgr.attach_app(app_ctx)
         try:
             module = importlib.import_module(module_name)
             panel_cls = getattr(module, class_name)
@@ -98,12 +101,12 @@ def _make_lazy_factory(
     return _factory
 
 
-def register_all_panels() -> None:
+def register_all_panels(platform_mgr: PlatformManager) -> None:
     """Register lazy factories for every built-in Pillqube panel."""
     for panel_id, module_name, class_name in _PANEL_SPECS:
         register_panel_factory(
             panel_id,
-            _make_lazy_factory(panel_id, module_name, class_name),
+            _make_lazy_factory(panel_id, module_name, class_name, platform_mgr),
         )
 
 
@@ -166,11 +169,14 @@ def main() -> int:
         print(f"{APP_NAME} is already running.", file=sys.stderr)
         return 0
 
+    platform_mgr = PlatformManager()
     try:
-        register_all_panels()
+        register_all_panels(platform_mgr)
+        GLib.idle_add(lambda: (platform_mgr.start(), False)[1])
         run_app()
         return 0
     finally:
+        platform_mgr.shutdown()
         _release_instance_lock(lock_fd)
 
 
