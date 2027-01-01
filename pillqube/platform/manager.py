@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import inspect
 import logging
 import os
+import re
 import sys
 from typing import Any, Optional
 
@@ -13,7 +13,9 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gio, GLib, Gtk
 
-from pillqube.core.constants import CONFIG_FILE, PanelId
+from pillqube.core import config as config_mod
+from pillqube.core import kept
+from pillqube.core.constants import APP_NAME, CONFIG_DIR, CONFIG_FILE, PanelId
 from pillqube.platform import autostart
 from pillqube.platform.hotkeys import HotkeyManager
 from pillqube.platform.popups import SystemPopupWatcher
@@ -22,87 +24,143 @@ from pillqube.platform.x11_window import WindowStateWatcher, set_top_strut
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_TOGGLE_KEY = "Ctrl+Alt+Space"
-_DEFAULT_SEARCH_KEY = "Alt+Space"
-_DEFAULT_STRUT_PX = 40
 _DISCOVER_INTERVAL_MS = 250
 _DISCOVER_MAX_TRIES = 24
 
 
+def _save_start_at_login(enabled: bool) -> bool:
+    """Persist ``[general] start_at_login`` in config.toml while keeping comments."""
+    try:
+        text = CONFIG_FILE.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        text = ""
+    except OSError as exc:
+        logger.debug("could not read config.toml for start_at_login: %s", exc)
+        return False
+
+    has_bom = text.startswith("\ufeff")
+    body = text[1:] if has_bom else text
+    newline = "\r\n" if "\r\n" in body else "\n"
+    val_toml = "true" if enabled else "false"
+    lines = body.splitlines(keepends=True)
+
+    header_re = re.compile(r"^\s*\[([^\[\]]+)\]\s*(?:#.*)?$")
+    array_header_re = re.compile(r"^\s*\[\[([^\[\]]+)\]\]\s*(?:#.*)?$")
+    key_re = re.compile(r"^(\s*start_at_login\s*=\s*)([^#\r\n]*)(#.*)?$")
+
+    out: list[str] = []
+    current_section = ""
+    found_section = False
+    replaced = False
+
+    for raw_line in lines:
+        ending = (
+            "\r\n"
+            if raw_line.endswith("\r\n")
+            else ("\n" if raw_line.endswith("\n") else "")
+        )
+        line = raw_line[: len(raw_line) - len(ending)]
+
+        hdr = header_re.match(line)
+        arr_hdr = array_header_re.match(line)
+        if hdr or arr_hdr:
+            if current_section == "general" and not replaced:
+                out.append(f"start_at_login = {val_toml}{ending or newline}")
+                replaced = True
+            current_section = (hdr.group(1) if hdr else arr_hdr.group(1)).strip()
+            if hdr and current_section == "general":
+                found_section = True
+            out.append(raw_line)
+            continue
+
+        if current_section == "general" and not replaced:
+            km = key_re.match(line)
+            if km:
+                comment = f" {km.group(3)}" if km.group(3) else ""
+                out.append(f"{km.group(1)}{val_toml}{comment}{ending}")
+                replaced = True
+                continue
+
+        out.append(raw_line)
+
+    if current_section == "general" and not replaced:
+        if out and not out[-1].endswith(("\n", "\r\n")):
+            out[-1] += newline
+        out.append(f"start_at_login = {val_toml}{newline}")
+        replaced = True
+    elif not found_section and not replaced:
+        if out and not out[-1].endswith(("\n", "\r\n")):
+            out[-1] += newline
+        if out and out[-1].strip() != "":
+            out.append(newline)
+        out.append(f"[general]{newline}start_at_login = {val_toml}{newline}")
+
+    updated = ("\ufeff" if has_bom else "") + "".join(out)
+    try:
+        config_mod.parse(updated)
+    except config_mod.ConfigError as exc:
+        logger.debug("refusing invalid start_at_login config update: %s", exc)
+        return False
+
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        kept.write_plain(CONFIG_FILE, updated.encode("utf-8"))
+        return True
+    except OSError as exc:
+        logger.debug("could not write start_at_login config: %s", exc)
+        return False
+
+
 def _build_popup(
-    PopupKind: Any,
+    popup_cls: Any,
     kind: str,
     title: str,
     body: str,
     icon_name: str,
     level: Optional[float],
 ) -> Optional[Any]:
-    """Construct a PopupKind compatible with current and future app.py definitions."""
-    factory = getattr(PopupKind, kind, None)
-    if callable(factory):
-        try:
-            sig = inspect.signature(factory)
-            params = list(sig.parameters.keys())
-            if len(params) == 1:
-                return factory(level if level is not None else title)
-            if len(params) == 2:
-                return factory(title, body)
-        except Exception:  # noqa: BLE001
-            pass
-
-    note_factory = getattr(PopupKind, "note", None)
-    if callable(note_factory):
-        try:
-            return note_factory(title, body, icon_name=icon_name)
-        except TypeError:
-            try:
-                return note_factory(title, body)
-            except Exception:  # noqa: BLE001
-                pass
-
+    """Construct the exact PopupKind matching each watcher event from popups.py."""
     try:
-        return PopupKind(
-            kind="note",
-            title=title,
-            body=body,
-            icon_name=icon_name,
-        )
+        if kind == "volume":
+            muted = body.strip().lower() == "muted"
+            lvl = (
+                0.0
+                if muted
+                else max(0.0, min(1.0, float(level if level is not None else 0.0)))
+            )
+            label = body if body else ("Muted" if muted else f"{round(lvl * 100)}%")
+            return popup_cls(
+                kind="volume",
+                title=label,
+                icon_name=icon_name,
+                level=lvl,
+                active=not muted,
+            )
+
+        if kind == "mic":
+            return popup_cls.mic(muted="muted" in title.lower())
+
+        if kind in ("caps_lock", "caps"):
+            return popup_cls.caps(on=title.strip().lower().endswith("on"))
+
+        if kind == "brightness":
+            lvl = max(0.0, min(1.0, float(level if level is not None else 0.0)))
+            return popup_cls.brightness(lvl)
+
+        if kind == "wifi":
+            connected = title.strip().lower().endswith("on")
+            return popup_cls.wifi("Wi-Fi", connected=connected)
+
+        if kind == "bluetooth":
+            connected = title.strip().lower().endswith("on")
+            if connected:
+                return popup_cls.bluetooth("Bluetooth")
+            return popup_cls.bluetooth_gone("Bluetooth")
+
+        return popup_cls.note(title, body, icon_name=icon_name)
     except Exception as exc:  # noqa: BLE001
         logger.debug("could not build popup for %s: %s", kind, exc)
         return None
-
-
-def _call_set_window_state(app_ctx: Any, state: str) -> None:
-    """Adaptively invoke ``app_ctx.set_window_state(...)`` regardless of parameter style."""
-    fn = getattr(app_ctx, "set_window_state", None)
-    if not callable(fn):
-        return
-    is_fs = state == "fullscreen"
-    is_max = state == "maximized"
-    try:
-        sig = inspect.signature(fn)
-        params = [
-            p
-            for p in sig.parameters.values()
-            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
-        ]
-        if len(params) == 1:
-            name = params[0].name.lower()
-            if "full" in name:
-                fn(is_fs)
-            else:
-                fn(state)
-        elif len(params) >= 2:
-            fn(is_fs, is_max)
-        else:
-            fn()
-    except TypeError:
-        try:
-            fn(is_fs, is_max)
-        except Exception:  # noqa: BLE001
-            pass
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("set_window_state call failed: %s", exc)
 
 
 class PlatformManager:
@@ -145,16 +203,36 @@ class PlatformManager:
         self._apply_hotkeys()
         self._win_watch.start()
         self._popups.start()
-        self._schedule_window_discovery()
+        self._resolve_window()
+        if self._window is None:
+            self._schedule_window_discovery()
 
     def attach_app(self, app_ctx: Any) -> None:
-        """Bind the running Pillqube app context when available."""
+        """Bind the running Pillqube app context and subscribe to config reloads."""
         if self._app_ctx is app_ctx:
             return
         self._app_ctx = app_ctx
+        register_listener = getattr(app_ctx, "register_config_listener", None)
+        if callable(register_listener):
+            register_listener(self._on_config_reloaded)
+        self._resolve_window()
         self._sync_from_config()
         self._apply_hotkeys()
         self._apply_top_strut()
+
+    def _resolve_window(self) -> Optional[Gtk.Window]:
+        if self._window is not None:
+            return self._window
+        if self._app_ctx is not None:
+            win = getattr(self._app_ctx, "window", None)
+            if isinstance(win, Gtk.Window):
+                self._window = win
+                return win
+        for win in Gtk.Window.list_toplevels():
+            if isinstance(win, Gtk.Window) and win.get_title() == APP_NAME:
+                self._window = win
+                return win
+        return None
 
     def _schedule_window_discovery(self) -> None:
         if self._discover_timer is not None or self._window is not None or self._stopped:
@@ -168,17 +246,11 @@ class PlatformManager:
         if self._stopped or self._window is not None:
             self._discover_timer = None
             return False
-
         self._discover_tries += 1
-        for win in Gtk.Window.list_toplevels():
-            if not isinstance(win, Gtk.Window):
-                continue
-            if win.get_type_hint() == Gdk.WindowTypeHint.NORMAL or win.get_visible():
-                self._window = win
-                self._apply_top_strut()
-                self._discover_timer = None
-                return False
-
+        if self._resolve_window() is not None:
+            self._apply_top_strut()
+            self._discover_timer = None
+            return False
         if self._discover_tries >= _DISCOVER_MAX_TRIES:
             self._discover_timer = None
             return False
@@ -188,6 +260,12 @@ class PlatformManager:
         if self._app_ctx is None:
             return None
         return getattr(self._app_ctx, "config", None)
+
+    def _on_config_reloaded(self) -> None:
+        self._sync_from_config()
+        self._apply_hotkeys()
+        self._apply_top_strut()
+        self._tray.sync_menu_state()
 
     def _sync_from_config(self) -> None:
         cfg = self._config()
@@ -200,20 +278,20 @@ class PlatformManager:
 
     def _apply_hotkeys(self) -> None:
         cfg = self._config()
-        toggle_key = _DEFAULT_TOGGLE_KEY
-        search_key = _DEFAULT_SEARCH_KEY
-        shot_key = "Ctrl+PrintScreen"
+        toggle_key = "off"
+        search_key = "alt+space"
+        shot_key = "ctrl+printscreen"
 
         if cfg is not None:
-            general = getattr(cfg, "general", None)
-            if general is not None:
-                toggle_key = str(getattr(general, "hotkey", toggle_key) or toggle_key)
+            island_cfg = getattr(cfg, "island", None)
+            if island_cfg is not None:
+                toggle_key = str(getattr(island_cfg, "key", "off") or "off")
             search_cfg = getattr(cfg, "search", None)
             if search_cfg is not None:
-                search_key = str(getattr(search_cfg, "hotkey", search_key) or search_key)
+                search_key = str(getattr(search_cfg, "key", "alt+space") or "off")
             shots_cfg = getattr(cfg, "screenshots", None)
             if shots_cfg is not None:
-                shot_key = str(getattr(shots_cfg, "key", shot_key) or "")
+                shot_key = str(getattr(shots_cfg, "key", "ctrl+printscreen") or "off")
 
         self._hotkeys.apply_bindings(
             [
@@ -224,40 +302,66 @@ class PlatformManager:
         )
 
     def _apply_top_strut(self) -> None:
-        if self._window is None:
+        win = self._resolve_window()
+        if win is None:
             return
         cfg = self._config()
         reserve = False
-        height = _DEFAULT_STRUT_PX
+        height = 0
+        mon_x = 0
+        mon_w: Optional[int] = None
+
         if cfg is not None:
             island = getattr(cfg, "island", None)
-            general = getattr(cfg, "general", None)
-            if island is not None and hasattr(island, "reserve_top"):
-                reserve = bool(island.reserve_top)
-            elif general is not None and hasattr(general, "reserve_top"):
-                reserve = bool(general.reserve_top)
-            if island is not None and hasattr(island, "height"):
-                height = int(island.height)
-        set_top_strut(self._window, height if reserve else 0)
+            if island is not None:
+                reserve = bool(getattr(island, "reserve", False))
+                collapsed_h = float(getattr(island, "collapsed_h", 34.0))
+                top_offset = float(getattr(island, "top_offset", 0.0))
+                shape = getattr(island, "shape", None)
+                is_hanging = shape is config_mod.Shape.HANGING
+                height = int(round(collapsed_h + (0.0 if is_hanging else top_offset)))
+
+        if self._app_ctx is not None:
+            mon = getattr(self._app_ctx, "monitor", None)
+            if mon is not None and getattr(mon, "rect", None) is not None:
+                mon_x = int(mon.rect.left)
+                mon_w = int(mon.rect.width)
+
+        set_top_strut(
+            win,
+            height if reserve else 0,
+            monitor_x=mon_x,
+            monitor_width=mon_w,
+        )
 
     def _on_window_state(self, state: str) -> None:
         if self._stopped or self._app_ctx is None:
             return
-        _call_set_window_state(self._app_ctx, state)
+        fn = getattr(self._app_ctx, "set_window_state", None)
+        if callable(fn):
+            fn(state)
 
-    def _popup_flag_enabled(self, kind: str) -> bool:
+    def _popup_flag_enabled(self, kind: str, title: str) -> bool:
         cfg = self._config()
         popups_cfg = getattr(cfg, "popups", None) if cfg is not None else None
         if popups_cfg is None:
             return True
-        if kind in ("volume", "mic") and hasattr(popups_cfg, "volume"):
-            return bool(popups_cfg.volume)
-        if kind == "brightness" and hasattr(popups_cfg, "brightness"):
-            return bool(popups_cfg.brightness)
-        if kind == "caps_lock" and hasattr(popups_cfg, "caps_lock"):
-            return bool(popups_cfg.caps_lock)
-        if kind in ("wifi", "bluetooth") and hasattr(popups_cfg, "controls"):
-            return bool(popups_cfg.controls)
+        if kind == "volume":
+            return bool(getattr(popups_cfg, "volume", True))
+        if kind == "mic":
+            return bool(getattr(popups_cfg, "mic", True))
+        if kind in ("caps_lock", "caps"):
+            return bool(getattr(popups_cfg, "caps_lock", True))
+        if kind == "brightness":
+            return bool(getattr(popups_cfg, "brightness", True))
+        if kind == "wifi":
+            return bool(getattr(popups_cfg, "wifi", False))
+        if kind == "bluetooth":
+            if title.strip().lower().endswith("off"):
+                return bool(getattr(popups_cfg, "bluetooth_gone", False))
+            return bool(getattr(popups_cfg, "bluetooth", True))
+        if kind == "notification":
+            return bool(getattr(popups_cfg, "notifications", True))
         return True
 
     def _on_system_popup(
@@ -270,7 +374,7 @@ class PlatformManager:
     ) -> None:
         if self._stopped or self._popups_muted or self._app_ctx is None:
             return
-        if not self._popup_flag_enabled(kind):
+        if not self._popup_flag_enabled(kind, title):
             return
         push = getattr(self._app_ctx, "push_popup", None)
         if not callable(push):
@@ -285,23 +389,17 @@ class PlatformManager:
 
     def _toggle_island(self) -> None:
         if self._app_ctx is not None:
-            for method_name in ("toggle", "toggle_open"):
-                fn = getattr(self._app_ctx, method_name, None)
-                if callable(fn):
-                    fn()
-                    return
-            is_open = getattr(self._app_ctx, "is_open", None)
-            if isinstance(is_open, bool):
-                fn = getattr(self._app_ctx, "collapse" if is_open else "expand", None)
-                if callable(fn):
-                    fn()
-                    return
-        if self._window is not None:
-            if self._window.get_visible():
-                self._window.hide()
+            fn = getattr(self._app_ctx, "toggle", None)
+            if callable(fn):
+                fn()
+                return
+        win = self._resolve_window()
+        if win is not None:
+            if win.get_visible():
+                win.hide()
             else:
-                self._window.show()
-                self._window.present()
+                win.show()
+                win.present()
 
     def _open_tab(self, panel_id: PanelId) -> None:
         if self._app_ctx is None:
@@ -331,15 +429,25 @@ class PlatformManager:
             reload_fn = getattr(self._app_ctx, "reload_config", None)
             if callable(reload_fn):
                 reload_fn()
-        self._apply_hotkeys()
-        self._apply_top_strut()
-        self._tray.sync_menu_state()
+                return
+        self._on_config_reloaded()
 
     def _set_popups_muted(self, muted: bool) -> None:
         self._popups_muted = bool(muted)
+        if self._app_ctx is not None:
+            fn = getattr(self._app_ctx, "set_popups_muted", None)
+            if callable(fn):
+                fn(self._popups_muted)
 
     def _set_autostart(self, enabled: bool) -> bool:
-        return autostart.set_enabled(enabled)
+        ok = autostart.set_enabled(enabled)
+        if ok:
+            _save_start_at_login(enabled)
+            if self._app_ctx is not None:
+                reload_fn = getattr(self._app_ctx, "reload_config", None)
+                if callable(reload_fn):
+                    reload_fn()
+        return ok
 
     def _restart_app(self) -> None:
         self.shutdown()
