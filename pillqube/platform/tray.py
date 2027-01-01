@@ -59,10 +59,12 @@ class TrayIcon:
         on_restart: Callable[[], None],
         on_quit: Callable[[], None],
         on_open_switcher: Optional[Callable[[], None]] = None,
+        on_open_settings: Optional[Callable[[], None]] = None,
     ) -> None:
         self._on_toggle_island = on_toggle_island
         self._on_open_tab = on_open_tab
         self._on_open_switcher = on_open_switcher
+        self._on_open_settings = on_open_settings
         self._on_open_config = on_open_config
         self._on_reload_config = on_reload_config
         self._on_toggle_popups_mute = on_toggle_popups_mute
@@ -142,6 +144,11 @@ class TrayIcon:
         toggle_item = Gtk.MenuItem(label="Show / Hide Pillqube")
         toggle_item.connect("activate", lambda _w: self._on_toggle_island())
         menu.append(toggle_item)
+
+        if self._on_open_settings is not None:
+            settings_item = Gtk.MenuItem(label="Settings…")
+            settings_item.connect("activate", lambda _w: self._on_open_settings())
+            menu.append(settings_item)
 
         menu.append(Gtk.SeparatorMenuItem())
 
