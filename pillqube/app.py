@@ -48,7 +48,6 @@ from pillqube.ui_fx import (
 logger = logging.getLogger(__name__)
 
 # Timing constants (milliseconds)
-POLL_MS = 120
 FRAME_MS = 16
 EQ_FRAME_MS = 90
 COUNTDOWN_MS = 1000
@@ -602,6 +601,7 @@ class PillqubeApp:
         self._fullscreen = False
         self._maximized = False
         self._dwell = HoverDwell()
+        self._hover_blocked = False
         self._paused = False
         self._popups_muted = False
         self._shutting_down = False
@@ -643,8 +643,8 @@ class PillqubeApp:
         self._active = 0
         self._tab_buttons: list[Gtk.Button] = []
 
-        # Timers
-        self._poll_timer: Optional[int] = None
+        # Timers (event-driven hover timer instead of continuous idle polling)
+        self._hover_timer: Optional[int] = None
         self._collapse_timer: Optional[int] = None
         self._popup_timer: Optional[int] = None
         self._clock_timer: Optional[int] = None
@@ -669,7 +669,6 @@ class PillqubeApp:
         self._transition_to(self._rest_size(), animate=False)
         self._apply_idle_visibility()
         self._schedule_clock_tick()
-        self._start_poll_timer()
         self._schedule_rest()
 
         if self._config_text is None:
@@ -713,10 +712,12 @@ class PillqubeApp:
             self._active_popup = None
             if not self.is_open:
                 self._transition_to(self._rest_size(), animate=True)
+                self._schedule_hover_expand()
 
     def expand(self, *, present: bool = False) -> None:
         if self._paused or self._presence.blocks_island():
             return
+        self._cancel_hover_timer()
         self._cancel_collapse_timer()
         self._cancel_rest_timer()
         self._stop_countdown_timer()
@@ -733,12 +734,14 @@ class PillqubeApp:
 
     def collapse(self) -> None:
         self._cancel_collapse_timer()
+        self._cancel_hover_timer()
         if self._size is not layout.SizeClass.EXPANDED:
             return
         if 0 <= self._active < len(self._panels):
             self._panels[self._active].on_close()
         self._win.set_focus(None)
         self._win.set_accept_focus(False)
+        self._hover_blocked = True
         self._dwell.block_until_leave()
         self._refresh_strip_extras()
         self._transition_to(self._rest_size(), animate=True)
@@ -784,12 +787,23 @@ class PillqubeApp:
         )
         if new_presence is self._presence:
             return
+        was_blocked = self._presence.blocks_island()
         self._presence = new_presence
-        if new_presence is Presence.HIDDEN and not self.is_open:
-            self._win.hide()
-            return
-        if not self._win.get_visible():
-            self._win.show()
+
+        if new_presence.blocks_island():
+            self._cancel_hover_timer()
+            self._stop_eq_timer()
+            if new_presence is Presence.HIDDEN and not self.is_open:
+                self._win.hide()
+                return
+        else:
+            if not self._win.get_visible():
+                self._win.show()
+            if was_blocked:
+                if self._is_live():
+                    self._start_eq_timer()
+                self._schedule_hover_expand()
+
         if not self.is_open and not self._size.is_popup():
             self._transition_to(self._rest_size(), animate=True)
             self._apply_idle_visibility()
@@ -849,6 +863,10 @@ class PillqubeApp:
         if not self.is_open and not self._size.is_popup():
             self._transition_to(self._rest_size(), animate=True)
             self._apply_idle_visibility()
+        if self.config.island.open_on is config_mod.OpenOn.HOVER:
+            self._schedule_hover_expand()
+        else:
+            self._cancel_hover_timer()
         self._win.queue_draw()
 
     def quit(self) -> None:
@@ -857,7 +875,7 @@ class PillqubeApp:
         self._shutting_down = True
         self._watcher.stop()
         for timer_id in (
-            self._poll_timer,
+            self._hover_timer,
             self._collapse_timer,
             self._popup_timer,
             self._clock_timer,
@@ -1561,7 +1579,6 @@ class PillqubeApp:
         md = False
         if self._dot_ready and self.is_open:
             if geom_changed:
-                # Keep dot locked onto the centered tab button while the window widens/shrinks.
                 self._sync_dot_to_active(snap=True)
             else:
                 prev_dx = self._dot_x.pos
@@ -1720,7 +1737,12 @@ class PillqubeApp:
         self._win.queue_draw()
 
     def _start_eq_timer(self) -> None:
-        if self._eq_timer is None and not self._shutting_down:
+        if (
+            self._eq_timer is None
+            and not self._shutting_down
+            and not self._presence.blocks_island()
+            and self._is_live()
+        ):
             self._eq_timer = GLib.timeout_add(EQ_FRAME_MS, self._on_eq_tick)
 
     def _stop_eq_timer(self) -> None:
@@ -1729,7 +1751,11 @@ class PillqubeApp:
             self._eq_timer = None
 
     def _on_eq_tick(self) -> bool:
-        if self._shutting_down or not self._is_live():
+        if (
+            self._shutting_down
+            or self._presence.blocks_island()
+            or not self._is_live()
+        ):
             self._eq_timer = None
             return False
         self._eq_phase += EQ_FRAME_MS / 1000.0
@@ -1750,8 +1776,10 @@ class PillqubeApp:
             if not self.is_open:
                 self._transition_to(self._rest_size(), animate=True)
                 self._apply_idle_visibility()
+                self._schedule_hover_expand()
             return
 
+        self._cancel_hover_timer()
         if not self._win.get_visible():
             self._win.show()
         self._popup_icon.set_from_icon_name(popup.icon_name, Gtk.IconSize.LARGE_TOOLBAR)
@@ -1887,7 +1915,7 @@ class PillqubeApp:
             lambda: (self._schedule_clock_tick(), False)[1],
         )
 
-    # --- Config retry, hover, collapse & rest timers ---
+    # --- Config retry, event-driven hover dwell, collapse & rest timers ---
 
     def _schedule_config_retry(self) -> None:
         if self._config_timer is None and not self._shutting_down:
@@ -1910,23 +1938,42 @@ class PillqubeApp:
             return False
         return bool(self._panels[self._active].holds_open())
 
-    def _start_poll_timer(self) -> None:
-        if self._poll_timer is None:
-            self._poll_timer = GLib.timeout_add(POLL_MS, self._on_poll)
+    def _cancel_hover_timer(self) -> None:
+        if self._hover_timer is not None:
+            GLib.source_remove(self._hover_timer)
+            self._hover_timer = None
 
-    def _on_poll(self) -> bool:
-        if self._shutting_down:
-            return False
+    def _schedule_hover_expand(self) -> None:
+        self._cancel_hover_timer()
         if (
-            self.config.island.open_on is config_mod.OpenOn.HOVER
-            and not self.is_open
-            and not self._size.is_popup()
-            and self._dwell.update(
-                self._pointer_inside, _monotonic_ms(), self.config.island.hover_delay_ms
-            )
+            self._shutting_down
+            or self._paused
+            or self._hover_blocked
+            or self._presence.blocks_island()
+            or self.config.island.open_on is not config_mod.OpenOn.HOVER
+            or self.is_open
+            or self._size.is_popup()
+            or not self._pointer_inside
         ):
-            self.expand()
-        return True
+            return
+        delay = max(1, int(self.config.island.hover_delay_ms))
+        self._hover_timer = GLib.timeout_add(delay, self._on_hover_timer)
+
+    def _on_hover_timer(self) -> bool:
+        self._hover_timer = None
+        if (
+            self._shutting_down
+            or self._paused
+            or self._hover_blocked
+            or self._presence.blocks_island()
+            or self.config.island.open_on is not config_mod.OpenOn.HOVER
+            or self.is_open
+            or self._size.is_popup()
+            or not self._pointer_inside
+        ):
+            return False
+        self.expand()
+        return False
 
     def _cancel_collapse_timer(self) -> None:
         if self._collapse_timer is not None:
@@ -1963,7 +2010,7 @@ class PillqubeApp:
                     panel.on_rest()
                 except Exception:  # noqa: BLE001
                     pass
-            gc.collect()
+            gc.collect(1)
         return False
 
     # --- Context menu & input events ---
@@ -2010,15 +2057,20 @@ class PillqubeApp:
         menu.popup_at_pointer(event)
 
     def _on_pointer_enter(self, _w: Gtk.Widget, _ev: Any) -> bool:
+        was_inside = self._pointer_inside
         self._pointer_inside = True
         self._cancel_collapse_timer()
+        if not was_inside and self._hover_timer is None:
+            self._schedule_hover_expand()
         return False
 
     def _on_pointer_leave(self, _w: Gtk.Widget, ev: Any) -> bool:
         if ev.detail == Gdk.NotifyType.INFERIOR:
             return False
         self._pointer_inside = False
+        self._hover_blocked = False
         self._dwell.reset()
+        self._cancel_hover_timer()
         if self.is_open and not self._holds_open():
             self._schedule_collapse()
         return False
