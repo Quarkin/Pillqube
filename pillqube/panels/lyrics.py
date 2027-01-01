@@ -6,6 +6,7 @@ from bisect import bisect_right
 from dataclasses import dataclass
 import json
 import logging
+import math
 import re
 import threading
 from typing import Any, Callable, Optional
@@ -101,7 +102,7 @@ def parse_lrc(raw_text: str) -> list[LyricLine]:
 
     for raw_line in cleaned.splitlines():
         trimmed_line = raw_line.strip()
-        if trimmed_line.startswith("[offset:") and trimmed_line.endswith("]"):
+        if trimmed_line.lower().startswith("[offset:") and trimmed_line.endswith("]"):
             value = trimmed_line[len("[offset:") : -1].strip()
             if _OFFSET_INT_RE.fullmatch(value):
                 offset_ms = int(value)
@@ -176,9 +177,12 @@ def strip_noise(text: str) -> str:
             open_idx = b_idx
             close_ch = "]"
 
-        close_idx = rest.find(close_ch, open_idx)
+        close_idx = rest.find(close_ch, open_idx + 1)
         if close_idx == -1:
-            break
+            # Skip unmatched opener so later valid noise tags still get stripped.
+            parts.append(rest[: open_idx + 1])
+            rest = rest[open_idx + 1 :]
+            continue
 
         inner = rest[open_idx + 1 : close_idx].lower()
         parts.append(rest[:open_idx])
@@ -197,8 +201,8 @@ def clean_terms(title: str, artist: str) -> tuple[str, str]:
         cleaned_title = cleaned_title.split(" | ", 1)[0].strip()
 
     cleaned_artist = artist.strip()
-    while cleaned_artist.endswith(" - Topic"):
-        cleaned_artist = cleaned_artist[: -len(" - Topic")]
+    while cleaned_artist.lower().endswith(" - topic"):
+        cleaned_artist = cleaned_artist[: -len(" - topic")].strip()
     if len(cleaned_artist) > 4 and cleaned_artist.lower().endswith("vevo"):
         cleaned_artist = cleaned_artist[:-4].strip()
 
@@ -226,8 +230,9 @@ def _synced_from_entry(entry: Any) -> Optional[list[LyricLine]]:
     return lines if lines else None
 
 
-def _encode(value: str) -> str:
-    return urllib.parse.quote(value, safe="")
+def _build_url(endpoint: str, params: dict[str, str]) -> str:
+    query = urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
+    return f"{LRCLIB_API_BASE}/{endpoint}?{query}"
 
 
 def _fetch_json(url: str) -> Any:
@@ -244,6 +249,9 @@ def _fetch_json(url: str) -> Any:
     )
     try:
         with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_S) as resp:
+            if not resp.geturl().startswith(f"{LRCLIB_API_BASE}/"):
+                logger.debug("LRCLIB redirected outside API base: %s", resp.geturl())
+                return None
             raw = resp.read(MAX_JSON_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as exc:
         if exc.code in (400, 404):
@@ -266,11 +274,10 @@ def _fetch_json(url: str) -> Any:
 
 
 def _search(title: str, artist: str, duration_ms: int) -> list[LyricLine]:
-    url = (
-        f"{LRCLIB_API_BASE}/search"
-        f"?artist_name={_encode(artist)}&track_name={_encode(title)}"
-    )
-    hits = _fetch_json(url)
+    params: dict[str, str] = {"track_name": title}
+    if artist:
+        params["artist_name"] = artist
+    hits = _fetch_json(_build_url("search", params))
     if not isinstance(hits, list):
         return []
 
@@ -283,6 +290,8 @@ def _search(title: str, artist: str, duration_ms: int) -> list[LyricLine]:
             if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool)
             else 0.0
         )
+        if not math.isfinite(hit_dur_ms):
+            continue
         if duration_ms != 0 and abs(hit_dur_ms - duration_ms) > DURATION_SLACK_MS:
             continue
         lines = _synced_from_entry(hit)
@@ -297,16 +306,19 @@ def lookup(query: TrackQuery) -> list[LyricLine]:
     if not title:
         return []
 
-    exact_url = (
-        f"{LRCLIB_API_BASE}/get"
-        f"?artist_name={_encode(artist)}"
-        f"&track_name={_encode(title)}"
-        f"&album_name={_encode(query.album)}"
-        f"&duration={max(0, int(query.duration_ms) // 1000)}"
-    )
-    exact_lines = _synced_from_entry(_fetch_json(exact_url))
-    if exact_lines is not None:
-        return exact_lines
+    if artist and query.duration_ms > 0:
+        exact_url = _build_url(
+            "get",
+            {
+                "artist_name": artist,
+                "track_name": title,
+                "album_name": query.album,
+                "duration": str(max(1, round(query.duration_ms / 1000.0))),
+            },
+        )
+        exact_lines = _synced_from_entry(_fetch_json(exact_url))
+        if exact_lines is not None:
+            return exact_lines
 
     found = _search(title, artist, query.duration_ms)
     if found:
@@ -333,14 +345,15 @@ def fetch(
 
         try:
             from gi.repository import GLib
-
-            def _deliver() -> bool:
-                on_done(lines)
-                return False
-
-            GLib.idle_add(_deliver)
-        except Exception:  # noqa: BLE001
+        except (ImportError, ValueError):
             on_done(lines)
+            return
+
+        def _deliver() -> bool:
+            on_done(lines)
+            return False
+
+        GLib.idle_add(_deliver)
 
     thread = threading.Thread(target=_worker, name="pillqube-lyrics", daemon=True)
     thread.start()
