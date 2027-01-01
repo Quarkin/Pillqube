@@ -58,9 +58,11 @@ class TrayIcon:
         get_popups_muted: Callable[[], bool],
         on_restart: Callable[[], None],
         on_quit: Callable[[], None],
+        on_open_switcher: Optional[Callable[[], None]] = None,
     ) -> None:
         self._on_toggle_island = on_toggle_island
         self._on_open_tab = on_open_tab
+        self._on_open_switcher = on_open_switcher
         self._on_open_config = on_open_config
         self._on_reload_config = on_reload_config
         self._on_toggle_popups_mute = on_toggle_popups_mute
@@ -152,6 +154,11 @@ class TrayIcon:
             item = Gtk.MenuItem(label=label)
             item.connect("activate", lambda _w, pid=panel_id: self._on_open_tab(pid))
             menu.append(item)
+
+        if self._on_open_switcher is not None:
+            sw_item = Gtk.MenuItem(label="Window Switcher")
+            sw_item.connect("activate", lambda _w: self._on_open_switcher())
+            menu.append(sw_item)
 
         menu.append(Gtk.SeparatorMenuItem())
 
