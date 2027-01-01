@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Pillqube
+Comment=Floating GTK 3 desktop island for Linux Mint / X11
+Exec=pillqube
+Icon=pillqube
+Terminal=false
+Categories=Utility;DesktopSettings;
+StartupNotify=false
