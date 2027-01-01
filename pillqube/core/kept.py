@@ -27,6 +27,10 @@ class DamagedFileError(OSError):
     """Raised when a file can be read from disk but its contents cannot be parsed."""
 
 
+class SealedFileError(OSError):
+    """Raised when a sealed file cannot be decrypted (keyring missing or locked)."""
+
+
 def configure_sealer(
     seal: Optional[_SealerFn],
     unseal: Optional[_SealerFn],
@@ -41,6 +45,22 @@ def configure_sealer(
         _require_seal = require_seal
 
 
+def has_sealer() -> bool:
+    """Return True when encrypt/decrypt callbacks have been configured."""
+    with _backend_lock:
+        return _seal_fn is not None and _unseal_fn is not None
+
+
+def is_sealed_file(path: Path | str) -> bool:
+    """Return True if ``path`` exists and begins with ``SEALED_PREFIX``."""
+    try:
+        with Path(path).open("rb") as handle:
+            head = handle.read(len(SEALED_PREFIX))
+        return head == SEALED_PREFIX
+    except OSError:
+        return False
+
+
 def _get_backend() -> tuple[Optional[_SealerFn], Optional[_SealerFn], bool]:
     with _backend_lock:
         return _seal_fn, _unseal_fn, _require_seal
@@ -53,7 +73,14 @@ def _atomic_write(target: Path, data: bytes, mode: int) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_CLOEXEC", 0)
     try:
         fd = os.open(tmp_path, flags, mode)
-        with os.fdopen(fd, "wb") as handle:
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, mode)
+            handle = os.fdopen(fd, "wb")
+        except Exception:
+            os.close(fd)
+            raise
+        with handle:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
@@ -82,10 +109,10 @@ def write(path: Path | str, data: bytes, *, seal: Optional[bool] = None) -> None
     should_seal = require_seal if seal is None else seal
     if should_seal:
         if seal_fn is None:
-            raise OSError("encryption backend unavailable")
+            raise SealedFileError("encryption backend unavailable")
         protected = seal_fn(data)
         if protected is None:
-            raise OSError("could not encrypt data")
+            raise SealedFileError("could not encrypt data (keyring locked or unavailable)")
         payload = SEALED_PREFIX + protected
     else:
         payload = data
@@ -98,10 +125,10 @@ def read(path: Path | str) -> bytes:
     if raw.startswith(SEALED_PREFIX):
         _, unseal_fn, _ = _get_backend()
         if unseal_fn is None:
-            raise OSError("sealed file cannot be decrypted")
+            raise SealedFileError("sealed file cannot be decrypted (no keyring backend)")
         unsealed = unseal_fn(raw[len(SEALED_PREFIX) :])
         if unsealed is None:
-            raise OSError("sealed file cannot be decrypted for this user")
+            raise SealedFileError("sealed file cannot be decrypted for this user")
         return unsealed
     return raw
 
@@ -111,10 +138,15 @@ def is_damaged(exc: BaseException) -> bool:
     return isinstance(exc, (DamagedFileError, json.JSONDecodeError, UnicodeDecodeError))
 
 
+def is_sealed_error(exc: BaseException) -> bool:
+    """Return True when decryption or encryption failed due to keyring state."""
+    return isinstance(exc, SealedFileError)
+
+
 def put_aside(path: Path | str) -> Path:
-    """Move an unreadable or corrupt file to a sibling ``.bad`` file."""
+    """Move an unreadable or corrupt file to a sibling ``<name>.bad`` file."""
     target = Path(path)
-    bad_path = target.with_suffix(".bad")
+    bad_path = target.with_name(f"{target.name}.bad")
     os.replace(target, bad_path)
     return bad_path
 
@@ -127,7 +159,8 @@ def try_load(
 ) -> Any:
     """Load JSON from ``path``; return ``default_factory()`` if missing.
 
-    Raises ``DamagedFileError`` on corrupt UTF-8/JSON or type mismatch, and
+    Raises ``SealedFileError`` if a sealed file cannot be decrypted,
+    ``DamagedFileError`` on corrupt UTF-8/JSON or type mismatch, and
     propagates other ``OSError`` failures without modifying the file.
     """
     target = Path(path)
@@ -158,20 +191,23 @@ def load(
 ) -> Any:
     """Load JSON from ``path``, returning a default if missing or unreadable.
 
-    Damaged files are moved aside to ``.bad`` so they are not overwritten;
-    other read errors (such as permission or decryption failures) copy the
-    file to ``.bad`` best-effort while leaving the original untouched.
+    Damaged files are moved aside to ``<name>.bad`` so they are not overwritten.
+    Sealed files that cannot be decrypted are left untouched without spawning
+    extra copies; other read errors copy best-effort to ``<name>.bad``.
     """
     target = Path(path)
     try:
         return try_load(target, default_factory, expected_type=expected_type)
     except (OSError, ValueError) as exc:
+        if is_sealed_error(exc):
+            logger.warning("could not decrypt %s: %s", target, exc)
+            return default_factory()
         logger.debug("reading %s failed: %s", target, exc)
         try:
             if is_damaged(exc):
                 put_aside(target)
             elif target.exists():
-                shutil.copy2(target, target.with_suffix(".bad"))
+                shutil.copy2(target, target.with_name(f"{target.name}.bad"))
         except OSError:
             pass
         return default_factory()
