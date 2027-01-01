@@ -82,6 +82,12 @@ def _clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
 
 
+def _clear_children(container: Gtk.Container) -> None:
+    for child in container.get_children():
+        container.remove(child)
+        child.destroy()
+
+
 # --- Domain types ---
 
 
@@ -94,7 +100,7 @@ class SliderKind(str, Enum):
 @dataclass(frozen=True)
 class SliderRef:
     kind: SliderKind
-    app_index: int = -1
+    app_key: str = ""
 
 
 class TileId(str, Enum):
@@ -269,13 +275,15 @@ def merged(
         incoming.volume = (val, incoming.volume[1] and val <= 0.0)
     elif ref.kind is SliderKind.BRIGHTNESS and incoming.brightness is not None:
         incoming.brightness = val
-    elif ref.kind is SliderKind.APP and 0 <= ref.app_index < len(incoming.apps):
-        app = incoming.apps[ref.app_index]
-        incoming.apps[ref.app_index] = replace(
-            app,
-            level=val,
-            muted=(app.muted and val <= 0.0),
-        )
+    elif ref.kind is SliderKind.APP and ref.app_key:
+        for idx, app in enumerate(incoming.apps):
+            if app.key == ref.app_key:
+                incoming.apps[idx] = replace(
+                    app,
+                    level=val,
+                    muted=(app.muted and val <= 0.0),
+                )
+                break
     return incoming
 
 
@@ -317,7 +325,7 @@ def battery_colour(charging: bool, theme: config_mod.Theme) -> Rgba:
     return CHARGING_LIGHT if lum < 128.0 else CHARGING_DARK
 
 
-def wifi_icon_name(bars: int, secure: bool) -> str:
+def wifi_icon_name(bars: int, _secure: bool) -> str:
     clamped = max(0, min(4, int(bars)))
     if clamped == 0:
         return "network-wireless-signal-none-symbolic"
@@ -479,14 +487,14 @@ def _detail_settings_link(kind: DetailKind) -> tuple[str, str]:
     return {
         DetailKind.WIFI: ("More Wi-Fi settings", "network"),
         DetailKind.BLUETOOTH: ("More Bluetooth settings", "bluetooth"),
-        DetailKind.ACCESSIBILITY: ("More accessibility settings", "accessibility"),
+        DetailKind.ACCESSIBILITY: ("More accessibility settings", "universal-access"),
         DetailKind.PROJECT: ("More display settings", "display"),
         DetailKind.CAST: ("More display settings", "display"),
     }[kind]
 
 
 def _detail_empty_text(kind: DetailKind, st: ControlsState) -> str:
-    if kind is DetailKind.BLUETOOTH and not st.list_ready and st.list_slow:
+    if kind is DetailKind.BLUETOOTH and st.list_slow:
         return "Bluetooth devices are taking a while to appear. Check Bluetooth settings if it stays empty."
     if not st.list_ready and kind in (DetailKind.WIFI, DetailKind.BLUETOOTH):
         return "Looking…"
@@ -548,10 +556,11 @@ def _cmd_env() -> dict[str, str]:
     return env
 
 
-def _run_cmd(
+def _run_cmd_status(
     args: list[str],
     timeout: float = CMD_TIMEOUT_S,
-) -> tuple[bool, str]:
+) -> tuple[bool, str, bool]:
+    """Return ``(ok, stdout, timed_out)``."""
     try:
         proc = subprocess.run(
             args,
@@ -563,9 +572,19 @@ def _run_cmd(
             env=_cmd_env(),
             check=False,
         )
+    except subprocess.TimeoutExpired:
+        return (False, "", True)
     except (FileNotFoundError, subprocess.SubprocessError, OSError):
-        return (False, "")
-    return (proc.returncode == 0, proc.stdout)
+        return (False, "", False)
+    return (proc.returncode == 0, proc.stdout, False)
+
+
+def _run_cmd(
+    args: list[str],
+    timeout: float = CMD_TIMEOUT_S,
+) -> tuple[bool, str]:
+    ok, out, _timed_out = _run_cmd_status(args, timeout=timeout)
+    return (ok, out)
 
 
 def _open_system_settings(page: str = "") -> None:
@@ -578,6 +597,7 @@ def _open_system_settings(page: str = "") -> None:
         gnome_map = {
             "network": "wifi",
             "bluetooth": "bluetooth",
+            "universal-access": "universal-access",
             "accessibility": "universal-access",
             "display": "display",
             "sound": "sound",
@@ -804,7 +824,7 @@ def _probe_xrandr_displays() -> tuple[list[str], list[BrightnessScreen], Optiona
         return ([], [], None)
 
     connected: list[str] = []
-    active: list[tuple[str, str]] = []  # (name, position "+x+y")
+    active: list[tuple[str, str]] = []
     xrandr_screens: list[BrightnessScreen] = []
     cur_name: Optional[str] = None
     cur_connected = False
@@ -889,13 +909,16 @@ def _probe_wifi(scan_list: bool, rescan: bool) -> tuple[
     Optional[str],
     Optional[str],
     list[WifiNet],
+    bool,
 ]:
     if not shutil.which("nmcli"):
-        return (None, None, None, [])
+        return (None, None, None, [], False)
 
-    ok_dev, dev_out = _run_cmd(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device"])
+    ok_dev, dev_out, dev_to = _run_cmd_status(
+        ["nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device"]
+    )
     if not ok_dev:
-        return (None, None, None, [])
+        return (None, None, None, [], dev_to)
 
     wifi_iface: Optional[str] = None
     active_conn: Optional[str] = None
@@ -908,7 +931,7 @@ def _probe_wifi(scan_list: bool, rescan: bool) -> tuple[
             break
 
     if wifi_iface is None:
-        return (None, None, None, [])
+        return (None, None, None, [], False)
 
     ok_radio, radio_out = _run_cmd(["nmcli", "radio", "wifi"])
     wifi_on: Optional[bool] = None
@@ -920,6 +943,7 @@ def _probe_wifi(scan_list: bool, rescan: bool) -> tuple[
             wifi_on = False
 
     networks: list[WifiNet] = []
+    scan_timed_out = False
     if scan_list and wifi_on is True:
         cmd = [
             "nmcli",
@@ -932,7 +956,7 @@ def _probe_wifi(scan_list: bool, rescan: bool) -> tuple[
             "--rescan",
             "yes" if rescan else "no",
         ]
-        ok_list, list_out = _run_cmd(cmd, timeout=SCAN_TIMEOUT_S)
+        ok_list, list_out, scan_timed_out = _run_cmd_status(cmd, timeout=SCAN_TIMEOUT_S)
         if ok_list:
             best_by_ssid: dict[str, WifiNet] = {}
             for raw in list_out.splitlines():
@@ -969,7 +993,7 @@ def _probe_wifi(scan_list: bool, rescan: bool) -> tuple[
                     active_conn = net.ssid
                     break
 
-    return (wifi_on, active_conn if wifi_on else None, wifi_iface, networks)
+    return (wifi_on, active_conn if wifi_on else None, wifi_iface, networks, scan_timed_out)
 
 
 def _set_wifi(enabled: bool) -> None:
@@ -987,10 +1011,12 @@ def _set_airplane(enabled: bool) -> None:
 def _connect_wifi(ssid: str) -> Optional[str]:
     if not shutil.which("nmcli") or not ssid:
         return "Wi-Fi tool unavailable."
-    ok, _ = _run_cmd(["nmcli", "connection", "up", "id", "--", ssid], timeout=SCAN_TIMEOUT_S)
+    if "\x00" in ssid or "\n" in ssid or "\r" in ssid or ssid.startswith("-"):
+        return "Use More Wi-Fi settings for this network name."
+    ok, _ = _run_cmd(["nmcli", "connection", "up", "id", ssid], timeout=SCAN_TIMEOUT_S)
     if ok:
         return None
-    ok2, _ = _run_cmd(["nmcli", "device", "wifi", "connect", "--", ssid], timeout=SCAN_TIMEOUT_S)
+    ok2, _ = _run_cmd(["nmcli", "device", "wifi", "connect", ssid], timeout=SCAN_TIMEOUT_S)
     if ok2:
         return None
     return "Could not connect. Try More Wi-Fi settings."
@@ -1011,64 +1037,94 @@ def _bt_is_audio(info_text: str) -> bool:
     return any(uuid in lower for uuid in ("0000110b", "0000111e", "00001108"))
 
 
+def _parse_bt_device_lines(raw_text: str) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    for line in _strip_ansi(raw_text).splitlines():
+        m_dev = re.match(r"^Device\s+([0-9A-Fa-f:]{17})\s+(.*)$", line.strip())
+        if not m_dev:
+            continue
+        addr, fallback_name = m_dev.group(1), m_dev.group(2).strip()
+        if _MAC_RE.fullmatch(addr):
+            out.append((addr, fallback_name))
+    return out
+
+
 def _probe_bluetooth(
     scan_devices: bool,
-) -> tuple[Optional[bool], Optional[tuple[str, Optional[int]]], list[BtDevice]]:
+) -> tuple[Optional[bool], Optional[tuple[str, Optional[int]]], list[BtDevice], bool]:
     if not shutil.which("bluetoothctl"):
-        return (None, None, [])
+        return (None, None, [], False)
 
-    ok_show, show_raw = _run_cmd(["bluetoothctl", "show"])
+    ok_show, show_raw, show_to = _run_cmd_status(["bluetoothctl", "show"])
     if not ok_show:
-        return (None, None, [])
+        return (None, None, [], show_to)
     show = _strip_ansi(show_raw)
     if "No default controller" in show:
-        return (None, None, [])
+        return (None, None, [], False)
 
     bt_on: Optional[bool] = None
     m_pow = re.search(r"Powered:\s*(yes|no)", show, re.IGNORECASE)
     if m_pow:
         bt_on = m_pow.group(1).lower() == "yes"
 
+    if bt_on is not True:
+        return (bt_on, None, [], False)
+
     connected_summary: Optional[tuple[str, Optional[int]]] = None
     devices: list[BtDevice] = []
-    if bt_on is True:
-        ok_dev, dev_raw = _run_cmd(["bluetoothctl", "devices", "Paired"])
-        if not ok_dev:
-            ok_dev, dev_raw = _run_cmd(["bluetoothctl", "paired-devices"])
-        if ok_dev:
-            for line in _strip_ansi(dev_raw).splitlines():
-                m_dev = re.match(r"^Device\s+([0-9A-Fa-f:]{17})\s+(.*)$", line.strip())
-                if not m_dev:
-                    continue
-                addr, fallback_name = m_dev.group(1), m_dev.group(2).strip()
-                if not _MAC_RE.fullmatch(addr):
-                    continue
-                # Always inspect devices when listing, or stop once a connected audio summary is found
-                if not scan_devices and connected_summary is not None:
-                    break
-                ok_info, info_raw = _run_cmd(["bluetoothctl", "info", addr])
+    timed_out = False
+
+    # Fast path when only the tile label is needed: query connected devices directly.
+    if not scan_devices:
+        ok_conn, conn_raw, conn_to = _run_cmd_status(["bluetoothctl", "devices", "Connected"])
+        if ok_conn:
+            for addr, fallback_name in _parse_bt_device_lines(conn_raw):
+                ok_info, info_raw, info_to = _run_cmd_status(["bluetoothctl", "info", addr])
+                timed_out = timed_out or info_to
                 info = _strip_ansi(info_raw) if ok_info else ""
                 m_name = re.search(r"^\s*Name:\s*(.+)$", info, re.MULTILINE)
                 name = m_name.group(1).strip() if m_name else fallback_name
-                connected = bool(re.search(r"^\s*Connected:\s*yes\b", info, re.MULTILINE))
                 m_bat = re.search(r"Battery Percentage:.*\((\d+)\)", info)
                 bat_pct = max(0, min(100, int(m_bat.group(1)))) if m_bat else None
-                if connected and connected_summary is None:
-                    connected_summary = (name, bat_pct)
-                if scan_devices:
-                    devices.append(
-                        BtDevice(
-                            address=addr,
-                            name=name,
-                            connected=connected,
-                            audio=_bt_is_audio(info),
-                            battery=bat_pct,
-                        )
-                    )
-            if scan_devices:
-                devices.sort(key=lambda d: (not d.connected, not d.audio, d.name.lower()))
+                connected_summary = (name, bat_pct)
+                break
+            return (bt_on, connected_summary, [], timed_out)
+        if conn_to:
+            return (bt_on, None, [], True)
 
-    return (bt_on, connected_summary, devices)
+    ok_dev, dev_raw, dev_to = _run_cmd_status(["bluetoothctl", "devices", "Paired"])
+    if not ok_dev and not dev_to:
+        ok_dev, dev_raw, dev_to = _run_cmd_status(["bluetoothctl", "paired-devices"])
+    if not ok_dev:
+        return (bt_on, None, [], dev_to)
+
+    for addr, fallback_name in _parse_bt_device_lines(dev_raw):
+        if not scan_devices and connected_summary is not None:
+            break
+        ok_info, info_raw, info_to = _run_cmd_status(["bluetoothctl", "info", addr])
+        timed_out = timed_out or info_to
+        info = _strip_ansi(info_raw) if ok_info else ""
+        m_name = re.search(r"^\s*Name:\s*(.+)$", info, re.MULTILINE)
+        name = m_name.group(1).strip() if m_name else fallback_name
+        connected = bool(re.search(r"^\s*Connected:\s*yes\b", info, re.MULTILINE))
+        m_bat = re.search(r"Battery Percentage:.*\((\d+)\)", info)
+        bat_pct = max(0, min(100, int(m_bat.group(1)))) if m_bat else None
+        if connected and connected_summary is None:
+            connected_summary = (name, bat_pct)
+        if scan_devices:
+            devices.append(
+                BtDevice(
+                    address=addr,
+                    name=name,
+                    connected=connected,
+                    audio=_bt_is_audio(info),
+                    battery=bat_pct,
+                )
+            )
+    if scan_devices:
+        devices.sort(key=lambda d: (not d.connected, not d.audio, d.name.lower()))
+
+    return (bt_on, connected_summary, devices, timed_out)
 
 
 def _set_bluetooth(enabled: bool) -> None:
@@ -1212,9 +1268,12 @@ class ControlsPanel(BasePanel):
         super().__init__(app_ctx)
         self._state: Optional[ControlsState] = None
         self._lock = threading.Lock()
-        self._stop_event = threading.Event()
-        self._wake_event = threading.Event()
+        self._run_counter = 0
+        self._service_run_id: Optional[int] = None
+        self._stop_event: Optional[threading.Event] = None
+        self._wake_event: Optional[threading.Event] = None
         self._service_thread: Optional[threading.Thread] = None
+        self._settle_timer: Optional[int] = None
         self._stopped = False
 
         self._action_gen = 0
@@ -1237,11 +1296,12 @@ class ControlsPanel(BasePanel):
         self._outputs_sig: Optional[tuple[Any, ...]] = None
         self._apps_sig: Optional[tuple[Any, ...]] = None
         self._detail_sig: Optional[tuple[Any, ...]] = None
-        self._app_scales: dict[int, Gtk.Scale] = {}
+        self._app_scales: dict[str, Gtk.Scale] = {}
+        self._app_mute_icons: dict[str, Gtk.Image] = {}
 
         self._css_provider = Gtk.CssProvider()
         self._css_attached = False
-        self._theme_sig: Optional[tuple[Rgba, Rgba, Rgba, Rgba]] = None
+        self._theme_sig: Optional[tuple[Rgba, Rgba, Rgba, Rgba, bool]] = None
 
     # --- Theme & CSS ---
 
@@ -1251,7 +1311,8 @@ class ControlsPanel(BasePanel):
 
     def _apply_css(self) -> None:
         theme = self._theme()
-        sig = (theme.tint, theme.text, theme.subtext, theme.accent)
+        charging = bool(self._state and self._state.battery and self._state.battery[1])
+        sig = (theme.tint, theme.text, theme.subtext, theme.accent, charging)
         if sig == self._theme_sig:
             return
         self._theme_sig = sig
@@ -1269,10 +1330,7 @@ class ControlsPanel(BasePanel):
         dim_text = Rgba(theme.subtext.r, theme.subtext.g, theme.subtext.b, 0x90)
         split_line_on = Rgba(ON_ICON.r, ON_ICON.g, ON_ICON.b, 0x40)
         split_line_off = Rgba(theme.text.r, theme.text.g, theme.text.b, 0x30)
-        bat_col = battery_colour(
-            bool(self._state and self._state.battery and self._state.battery[1]),
-            theme,
-        )
+        bat_col = battery_colour(charging, theme)
 
         css = f"""
         .pq-ctl-card {{
@@ -1444,6 +1502,17 @@ class ControlsPanel(BasePanel):
             border-radius: 10px;
             padding: 6px 10px;
         }}
+        .pq-ctl-pick-btn {{
+            background-image: none;
+            background-color: transparent;
+            border: none;
+            border-radius: 10px;
+            padding: 0;
+            box-shadow: none;
+        }}
+        .pq-ctl-pick-btn:hover .pq-ctl-row {{
+            background-color: {faint_row_sel.to_css()};
+        }}
         .pq-ctl-row-btn {{
             background-image: none;
             background-color: {faint_btn.to_css()};
@@ -1518,6 +1587,7 @@ class ControlsPanel(BasePanel):
         scale.get_style_context().add_class("pq-ctl-scale")
         scale.connect("button-press-event", self._on_slider_press, ref)
         scale.connect("button-release-event", self._on_slider_release, ref)
+        scale.connect("grab-broken-event", self._on_slider_grab_broken, ref)
         scale.connect("value-changed", self._on_slider_changed, ref)
         return scale
 
@@ -1595,6 +1665,7 @@ class ControlsPanel(BasePanel):
         self._output_chip_lbl = Gtk.Label(label="No output device")
         self._output_chip_lbl.set_xalign(0.0)
         self._output_chip_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        self._output_chip_lbl.set_max_width_chars(18)
         self._output_chip_lbl.set_hexpand(True)
         self._output_chevron = Gtk.Image.new_from_icon_name(
             "pan-end-symbolic", Gtk.IconSize.MENU
@@ -1854,19 +1925,27 @@ class ControlsPanel(BasePanel):
     def on_open(self) -> None:
         super().on_open()
         self._apply_css()
+        self._refresh_ui()
         self._start_service()
 
     def on_close(self) -> None:
         super().on_close()
+        self._cancel_settle_timer()
         self._stop_service()
         self._dragging = None
         self._last_send_ms = None
         self._outputs_open = False
         self._apps_open = False
-        self._detail = None
+        with self._lock:
+            self._detail = None
+            self._rescan_requested = False
+        self._detail_sig = None
         self._pending = None
         if self._widget is not None:
             self._left_stack.set_visible_child_name("cards")
+            self._root_stack.set_visible_child_name(
+                "main" if self._state is not None else "loading"
+            )
 
     def on_event(self, event_name: str, payload: Any = None) -> None:
         if event_name == "config_changed":
@@ -1875,6 +1954,7 @@ class ControlsPanel(BasePanel):
 
     def shutdown(self) -> None:
         self._stopped = True
+        self._cancel_settle_timer()
         self._stop_service()
         if self._css_attached:
             screen = Gdk.Screen.get_default()
@@ -1883,28 +1963,52 @@ class ControlsPanel(BasePanel):
             self._css_attached = False
         super().shutdown()
 
-    # --- Background service thread (active only while tab is open) ---
+    # --- Background service thread (active only while tab is open, non-blocking stop) ---
 
     def _start_service(self) -> None:
-        if self._service_thread is not None and self._service_thread.is_alive():
-            self._wake_event.set()
+        if (
+            self._service_run_id is not None
+            and self._service_thread is not None
+            and self._service_thread.is_alive()
+        ):
+            if self._wake_event is not None:
+                self._wake_event.set()
             return
-        self._stop_event.clear()
-        self._wake_event.clear()
-        self._service_thread = threading.Thread(
+        self._run_counter += 1
+        run_id = self._run_counter
+        stop_ev = threading.Event()
+        wake_ev = threading.Event()
+        self._service_run_id = run_id
+        self._stop_event = stop_ev
+        self._wake_event = wake_ev
+        thread = threading.Thread(
             target=self._service_loop,
+            args=(run_id, stop_ev, wake_ev),
             name="pillqube-controls",
             daemon=True,
         )
-        self._service_thread.start()
+        self._service_thread = thread
+        thread.start()
 
     def _stop_service(self) -> None:
-        self._stop_event.set()
-        self._wake_event.set()
-        thread = self._service_thread
+        # Signal exit immediately without blocking the GTK main thread.
+        self._service_run_id = None
+        if self._stop_event is not None:
+            self._stop_event.set()
+        if self._wake_event is not None:
+            self._wake_event.set()
+        self._stop_event = None
+        self._wake_event = None
         self._service_thread = None
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=0.3)
+
+    def _wake_service(self) -> None:
+        if self._wake_event is not None:
+            self._wake_event.set()
+
+    def _cancel_settle_timer(self) -> None:
+        if self._settle_timer is not None:
+            GLib.source_remove(self._settle_timer)
+            self._settle_timer = None
 
     def _next_gen(self) -> int:
         with self._lock:
@@ -1936,18 +2040,27 @@ class ControlsPanel(BasePanel):
                 self._pending = None
                 self._refresh_ui()
             if gen == self._get_gen():
-                # Short settle delay lets NetworkManager/BlueZ/PipeWire finish updating
-                GLib.timeout_add(int(SETTLE_DELAY_S * 1000), self._wake_after_action)
+                self._cancel_settle_timer()
+                self._settle_timer = GLib.timeout_add(
+                    int(SETTLE_DELAY_S * 1000), self._wake_after_action
+                )
 
         run_background(_runner, _done)
 
     def _wake_after_action(self) -> bool:
+        self._settle_timer = None
         if not self._stopped and self._is_open:
-            self._wake_event.set()
+            self._wake_service()
         return False
 
-    def _service_loop(self) -> None:
-        while not self._stop_event.is_set():
+    def _service_loop(
+        self,
+        run_id: int,
+        stop_ev: threading.Event,
+        wake_ev: threading.Event,
+    ) -> None:
+        last_full: Optional[ControlsState] = None
+        while not stop_ev.is_set():
             with self._lock:
                 gen = self._action_gen
                 detail = self._detail
@@ -1957,95 +2070,131 @@ class ControlsPanel(BasePanel):
                 redshift_on = self._night_redshift_on
                 screen_idx = self._screen_index
 
-            volume, mic_muted, outputs, apps = _probe_audio()
-            battery = _probe_battery()
-            backlights = _probe_backlight_screens()
-            display_outputs, xrandr_screens, project_mode = _probe_xrandr_displays()
-            screens = backlights if backlights else xrandr_screens
-            if screens:
-                idx = screen_idx % len(screens)
-                cur_screen = screens[idx]
-                brightness: Optional[float] = cur_screen.level
-                screen_label: Optional[str] = cur_screen.label
-            else:
-                idx = 0
-                brightness = None
-                screen_label = None
-
-            wifi_on, wifi_name, wifi_iface, networks = _probe_wifi(
-                scan_list=(detail is DetailKind.WIFI),
-                rescan=do_rescan,
-            )
-            bt_on, bt_connected, bt_devices = _probe_bluetooth(
-                scan_devices=(detail is DetailKind.BLUETOOTH),
-            )
-            if wifi_on is None and bt_on is None:
-                airplane: Optional[bool] = None
-            else:
-                airplane = all(
-                    state is False for state in (wifi_on, bt_on) if state is not None
+            # On radio detail pages, skip unrelated probes so scans stay snappy.
+            if detail is DetailKind.WIFI and last_full is not None:
+                wifi_on, wifi_name, wifi_iface, networks, wifi_to = _probe_wifi(
+                    scan_list=True,
+                    rescan=do_rescan,
                 )
-            energy_saver = _probe_energy_saver()
-            night_light = _probe_night_light(redshift_on)
-            access = _probe_access()
+                list_ready = (wifi_on is not True) or bool(networks) or (not wifi_to and not do_rescan)
+                fresh = replace(
+                    last_full,
+                    gen=gen,
+                    wifi=wifi_on,
+                    wifi_name=wifi_name,
+                    wifi_iface=wifi_iface,
+                    networks=networks,
+                    list_ready=list_ready,
+                    list_slow=False,
+                    error="Wi-Fi scan timed out" if wifi_to else None,
+                )
+            elif detail is DetailKind.BLUETOOTH and last_full is not None:
+                bt_on, bt_connected, bt_devices, bt_to = _probe_bluetooth(scan_devices=True)
+                elapsed = time.monotonic() - detail_opened
+                list_ready = (bt_on is not True) or bool(bt_devices) or not bt_to
+                list_slow = bt_on is True and not bt_devices and bt_to and elapsed >= BT_SLOW_SECONDS
+                fresh = replace(
+                    last_full,
+                    gen=gen,
+                    bluetooth=bt_on,
+                    bt_connected=bt_connected,
+                    bt_devices=bt_devices,
+                    list_ready=list_ready,
+                    list_slow=list_slow,
+                    error=None,
+                )
+            else:
+                volume, mic_muted, outputs, apps = _probe_audio()
+                battery = _probe_battery()
+                backlights = _probe_backlight_screens()
+                display_outputs, xrandr_screens, project_mode = _probe_xrandr_displays()
+                screens = backlights if backlights else xrandr_screens
+                if screens:
+                    idx = screen_idx % len(screens)
+                    cur_screen = screens[idx]
+                    brightness: Optional[float] = cur_screen.level
+                    screen_label: Optional[str] = cur_screen.label
+                else:
+                    idx = 0
+                    brightness = None
+                    screen_label = None
 
-            list_ready = detail not in (DetailKind.WIFI, DetailKind.BLUETOOTH) or (
-                (detail is DetailKind.WIFI and (wifi_on is not True or networks or not do_rescan))
-                or (detail is DetailKind.BLUETOOTH and (bt_on is not True or bool(bt_devices) or (time.monotonic() - detail_opened) >= 1.0))
-            )
-            list_slow = (
-                detail is DetailKind.BLUETOOTH
-                and bt_on is True
-                and not bt_devices
-                and (time.monotonic() - detail_opened) >= BT_SLOW_SECONDS
-            )
+                wifi_on, wifi_name, wifi_iface, networks, wifi_to = _probe_wifi(
+                    scan_list=(detail is DetailKind.WIFI),
+                    rescan=do_rescan,
+                )
+                bt_on, bt_connected, bt_devices, bt_to = _probe_bluetooth(
+                    scan_devices=(detail is DetailKind.BLUETOOTH),
+                )
+                if wifi_on is None and bt_on is None:
+                    airplane: Optional[bool] = None
+                else:
+                    airplane = all(
+                        state is False for state in (wifi_on, bt_on) if state is not None
+                    )
+                energy_saver = _probe_energy_saver()
+                night_light = _probe_night_light(redshift_on)
+                access = _probe_access()
 
-            fresh = ControlsState(
-                gen=gen,
-                volume=volume,
-                mic_muted=mic_muted,
-                outputs=outputs,
-                apps=apps,
-                brightness=brightness,
-                screen_label=screen_label,
-                screen_index=idx,
-                screens=screens,
-                battery=battery,
-                wifi=wifi_on,
-                wifi_name=wifi_name,
-                wifi_iface=wifi_iface,
-                networks=networks,
-                bluetooth=bt_on,
-                bt_connected=bt_connected,
-                bt_devices=bt_devices,
-                airplane=airplane,
-                energy_saver=energy_saver,
-                night_light=night_light,
-                hotspot=None,
-                nearby=None,
-                live_captions=None,
-                access=access,
-                project=project_mode,
-                display_outputs=display_outputs,
-                list_ready=list_ready,
-                list_slow=list_slow,
-                error=None,
-            )
+                elapsed = time.monotonic() - detail_opened
+                if detail is DetailKind.WIFI:
+                    list_ready = (wifi_on is not True) or bool(networks) or (not wifi_to and not do_rescan)
+                    list_slow = False
+                elif detail is DetailKind.BLUETOOTH:
+                    list_ready = (bt_on is not True) or bool(bt_devices) or not bt_to
+                    list_slow = bt_on is True and not bt_devices and bt_to and elapsed >= BT_SLOW_SECONDS
+                else:
+                    list_ready = True
+                    list_slow = False
 
-            if self._stop_event.is_set():
+                fresh = ControlsState(
+                    gen=gen,
+                    volume=volume,
+                    mic_muted=mic_muted,
+                    outputs=outputs,
+                    apps=apps,
+                    brightness=brightness,
+                    screen_label=screen_label,
+                    screen_index=idx,
+                    screens=screens,
+                    battery=battery,
+                    wifi=wifi_on,
+                    wifi_name=wifi_name,
+                    wifi_iface=wifi_iface,
+                    networks=networks,
+                    bluetooth=bt_on,
+                    bt_connected=bt_connected,
+                    bt_devices=bt_devices,
+                    airplane=airplane,
+                    energy_saver=energy_saver,
+                    night_light=night_light,
+                    hotspot=None,
+                    nearby=None,
+                    live_captions=None,
+                    access=access,
+                    project=project_mode,
+                    display_outputs=display_outputs,
+                    list_ready=list_ready,
+                    list_slow=list_slow,
+                    error=None,
+                )
+                last_full = fresh
+
+            if stop_ev.is_set():
                 return
-            GLib.idle_add(self._deliver_state, fresh)
-            self._wake_event.wait(timeout=POLL_INTERVAL_S)
-            self._wake_event.clear()
+            GLib.idle_add(self._deliver_state, run_id, fresh)
+            wake_ev.wait(timeout=POLL_INTERVAL_S)
+            wake_ev.clear()
 
-    def _deliver_state(self, incoming: ControlsState) -> bool:
-        if self._stopped or not self._is_open:
+    def _deliver_state(self, run_id: int, incoming: ControlsState) -> bool:
+        if self._stopped or not self._is_open or run_id != self._service_run_id:
             return False
         if incoming.gen < self._get_gen():
             return False
         self._pending = None
         self._state = merged(incoming, self._dragging)
-        self._screen_index = self._state.screen_index
+        with self._lock:
+            self._screen_index = self._state.screen_index
         self._refresh_ui()
         return False
 
@@ -2054,7 +2203,6 @@ class ControlsPanel(BasePanel):
     def _refresh_ui(self) -> None:
         if self._widget is None:
             return
-        self._theme_sig = None
         self._apply_css()
         st = self._state
         if st is None:
@@ -2178,8 +2326,7 @@ class ControlsPanel(BasePanel):
         if sig == self._outputs_sig:
             return
         self._outputs_sig = sig
-        for child in self._outputs_box.get_children():
-            self._outputs_box.remove(child)
+        _clear_children(self._outputs_box)
         for out in st.outputs:
             btn = Gtk.Button()
             btn.set_relief(Gtk.ReliefStyle.NONE)
@@ -2207,22 +2354,29 @@ class ControlsPanel(BasePanel):
         self._outputs_box.show_all()
 
     def _update_apps_list(self, st: ControlsState) -> None:
+        dragging_app = (
+            self._dragging[0].app_key
+            if (self._dragging is not None and self._dragging[0].kind is SliderKind.APP)
+            else None
+        )
         if not st.apps:
+            if dragging_app is not None:
+                return
             self._apps_sig = ()
-            for child in self._apps_list_box.get_children():
-                self._apps_list_box.remove(child)
+            _clear_children(self._apps_list_box)
             self._app_scales.clear()
+            self._app_mute_icons.clear()
             self._apps_empty_lbl.show()
             return
 
         self._apps_empty_lbl.hide()
         struct_sig = tuple((a.key, a.name, a.muted) for a in st.apps)
-        if struct_sig != self._apps_sig:
+        if struct_sig != self._apps_sig and dragging_app is None:
             self._apps_sig = struct_sig
-            for child in self._apps_list_box.get_children():
-                self._apps_list_box.remove(child)
+            _clear_children(self._apps_list_box)
             self._app_scales.clear()
-            for idx, app in enumerate(st.apps):
+            self._app_mute_icons.clear()
+            for app in st.apps:
                 box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
                 lbl = Gtk.Label(label=app.name)
                 lbl.get_style_context().add_class("pq-ctl-sub")
@@ -2233,16 +2387,16 @@ class ControlsPanel(BasePanel):
                 mute_btn.set_relief(Gtk.ReliefStyle.NONE)
                 mute_btn.set_focus_on_click(False)
                 mute_btn.get_style_context().add_class("pq-ctl-icon-btn")
-                mute_btn.set_image(
-                    Gtk.Image.new_from_icon_name(
-                        volume_icon_name(app.level, app.muted), Gtk.IconSize.MENU
-                    )
+                mute_img = Gtk.Image.new_from_icon_name(
+                    volume_icon_name(app.level, app.muted), Gtk.IconSize.MENU
                 )
-                mute_btn.connect("clicked", self._on_app_mute, idx)
-                scale = self._make_slider(SliderRef(SliderKind.APP, idx))
+                mute_btn.set_image(mute_img)
+                mute_btn.connect("clicked", self._on_app_mute, app.key)
+                scale = self._make_slider(SliderRef(SliderKind.APP, app.key))
                 if app.muted:
                     scale.get_style_context().add_class("pq-ctl-muted")
-                self._app_scales[idx] = scale
+                self._app_scales[app.key] = scale
+                self._app_mute_icons[app.key] = mute_img
                 row.pack_start(mute_btn, False, False, 0)
                 row.pack_start(scale, True, True, 0)
                 box.pack_start(lbl, False, False, 0)
@@ -2252,11 +2406,9 @@ class ControlsPanel(BasePanel):
 
         self._updating_ui = True
         try:
-            for idx, app in enumerate(st.apps):
-                scale = self._app_scales.get(idx)
-                if scale is None:
-                    continue
-                if self._dragging is not None and self._dragging[0] == SliderRef(SliderKind.APP, idx):
+            for app in st.apps:
+                scale = self._app_scales.get(app.key)
+                if scale is None or app.key == dragging_app:
                     continue
                 scale.set_value(app.level)
         finally:
@@ -2269,10 +2421,8 @@ class ControlsPanel(BasePanel):
             return
         self._tiles_sig = sig
 
-        for child in self._tile_stack.get_children():
-            self._tile_stack.remove(child)
-        for child in self._dots_box.get_children():
-            self._dots_box.remove(child)
+        _clear_children(self._tile_stack)
+        _clear_children(self._dots_box)
 
         n_pages = max(1, (len(tiles) + TILES_PER_PAGE - 1) // TILES_PER_PAGE)
         self._page = max(0, min(self._page, n_pages - 1))
@@ -2422,8 +2572,7 @@ class ControlsPanel(BasePanel):
         rows = self._build_detail_rows(kind, st)
         if not rows:
             self._detail_sig = None
-            for child in self._detail_rows_box.get_children():
-                self._detail_rows_box.remove(child)
+            _clear_children(self._detail_rows_box)
             self._detail_scroll.hide()
             self._detail_empty_lbl.set_text(_detail_empty_text(kind, st))
             self._detail_empty_lbl.show()
@@ -2431,13 +2580,20 @@ class ControlsPanel(BasePanel):
 
         self._detail_empty_lbl.hide()
         self._detail_scroll.show()
-        sig = (kind, self._pending, tuple(rows))
+        # Exclude callable lambdas so unchanged rows keep their widgets alive across polls.
+        sig = (
+            kind,
+            self._pending,
+            tuple(
+                (icon, title, sub, selected, ctrl_kind, bool(ctrl_val) if ctrl_kind == "switch" else ctrl_val)
+                for icon, title, sub, selected, ctrl_kind, ctrl_val, _cb in rows
+            ),
+        )
         if sig == self._detail_sig:
             return
         self._detail_sig = sig
 
-        for child in self._detail_rows_box.get_children():
-            self._detail_rows_box.remove(child)
+        _clear_children(self._detail_rows_box)
 
         for icon_name, title, sub, selected, ctrl_kind, ctrl_val, callback in rows:
             row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -2475,11 +2631,15 @@ class ControlsPanel(BasePanel):
             elif ctrl_kind == "switch" and callback is not None:
                 sw = Gtk.Switch()
                 sw.set_active(bool(ctrl_val))
+                sw.set_state(bool(ctrl_val))
                 sw.set_valign(Gtk.Align.CENTER)
                 sw.set_can_focus(False)
                 sw.connect(
                     "state-set",
-                    lambda _s, active, cb=callback: (cb(active), False)[1],
+                    lambda _s, active, cb=callback: (
+                        (cb(active) if not self._updating_ui else None),
+                        False,
+                    )[1],
                 )
                 row.pack_end(sw, False, False, 0)
             elif ctrl_kind == "pick" and callback is not None:
@@ -2495,6 +2655,7 @@ class ControlsPanel(BasePanel):
                 btn = Gtk.Button()
                 btn.set_relief(Gtk.ReliefStyle.NONE)
                 btn.set_focus_on_click(False)
+                btn.get_style_context().add_class("pq-ctl-pick-btn")
                 btn.add(row)
                 btn.connect("clicked", lambda _b, cb=callback: cb())
                 self._detail_rows_box.pack_start(btn, False, False, 0)
@@ -2606,6 +2767,12 @@ class ControlsPanel(BasePanel):
         self._apply_slider(ref, val, done=True)
         return False
 
+    def _on_slider_grab_broken(self, widget: Gtk.Scale, _event: Any, ref: SliderRef) -> bool:
+        if self._dragging is not None and self._dragging[0] == ref:
+            self._dragging = None
+            self._apply_slider(ref, _clamp(widget.get_value(), 0.0, 1.0), done=True)
+        return False
+
     def _on_slider_changed(self, widget: Gtk.Scale, ref: SliderRef) -> None:
         if self._updating_ui:
             return
@@ -2623,8 +2790,10 @@ class ControlsPanel(BasePanel):
             return st.volume[0]
         if ref.kind is SliderKind.BRIGHTNESS and st.brightness is not None:
             return st.brightness
-        if ref.kind is SliderKind.APP and 0 <= ref.app_index < len(st.apps):
-            return st.apps[ref.app_index].level
+        if ref.kind is SliderKind.APP and ref.app_key:
+            for app in st.apps:
+                if app.key == ref.app_key:
+                    return app.level
         return 0.0
 
     def _apply_slider(self, ref: SliderRef, value: float, *, done: bool) -> None:
@@ -2639,9 +2808,20 @@ class ControlsPanel(BasePanel):
             self._vol_mute_icon.set_from_icon_name(
                 volume_icon_name(value, muted), Gtk.IconSize.MENU
             )
+            mute_ctx = self._vol_mute_btn.get_style_context()
+            scale_ctx = self._vol_scale.get_style_context()
+            if muted:
+                mute_ctx.remove_class("pq-ctl-round-btn")
+                mute_ctx.add_class("pq-ctl-round-muted")
+                scale_ctx.add_class("pq-ctl-muted")
+            else:
+                mute_ctx.remove_class("pq-ctl-round-muted")
+                mute_ctx.add_class("pq-ctl-round-btn")
+                scale_ctx.remove_class("pq-ctl-muted")
             work = lambda v=value: (_set_volume(v), None)[1]
         elif ref.kind is SliderKind.BRIGHTNESS and st.screens:
-            idx = self._screen_index % len(st.screens)
+            with self._lock:
+                idx = self._screen_index % len(st.screens)
             screen = st.screens[idx]
             st.brightness = value
             st.screens[idx] = replace(screen, level=value)
@@ -2649,14 +2829,25 @@ class ControlsPanel(BasePanel):
             self._br_pct_top.set_text(txt)
             self._br_pct_row.set_text(txt)
             work = lambda sc=screen, v=value: (_set_brightness(sc, v), None)[1]
-        elif ref.kind is SliderKind.APP and 0 <= ref.app_index < len(st.apps):
-            app = st.apps[ref.app_index]
-            st.apps[ref.app_index] = replace(
-                app,
-                level=value,
-                muted=(app.muted and value <= 0.0),
-            )
-            work = lambda key=app.key, v=value: (_set_app_volume(key, v), None)[1]
+        elif ref.kind is SliderKind.APP and ref.app_key:
+            for idx, app in enumerate(st.apps):
+                if app.key == ref.app_key:
+                    new_muted = app.muted and value <= 0.0
+                    st.apps[idx] = replace(app, level=value, muted=new_muted)
+                    mute_img = self._app_mute_icons.get(app.key)
+                    if mute_img is not None:
+                        mute_img.set_from_icon_name(
+                            volume_icon_name(value, new_muted), Gtk.IconSize.MENU
+                        )
+                    scale = self._app_scales.get(app.key)
+                    if scale is not None:
+                        s_ctx = scale.get_style_context()
+                        if new_muted:
+                            s_ctx.add_class("pq-ctl-muted")
+                        else:
+                            s_ctx.remove_class("pq-ctl-muted")
+                    work = lambda key=app.key, v=value: (_set_app_volume(key, v), None)[1]
+                    break
 
         if work is None:
             return
@@ -2696,23 +2887,27 @@ class ControlsPanel(BasePanel):
         self._apps_sig = None
         self._refresh_ui()
 
-    def _on_app_mute(self, _button: Gtk.Button, index: int) -> None:
+    def _on_app_mute(self, _button: Gtk.Button, app_key: str) -> None:
         st = self._state
-        if st is None or not (0 <= index < len(st.apps)):
+        if st is None:
             return
-        app = st.apps[index]
-        new_muted = not app.muted
-        st.apps[index] = replace(app, muted=new_muted)
-        self._dispatch_action(lambda k=app.key, m=new_muted: (_set_app_mute(k, m), None)[1])
-        self._refresh_ui()
+        for idx, app in enumerate(st.apps):
+            if app.key == app_key:
+                new_muted = not app.muted
+                st.apps[idx] = replace(app, muted=new_muted)
+                self._dispatch_action(lambda k=app.key, m=new_muted: (_set_app_mute(k, m), None)[1])
+                self._refresh_ui()
+                return
 
     def _on_switch_screen(self, _button: Gtk.Button) -> None:
         st = self._state
         if st is None or len(st.screens) <= 1:
             return
-        self._screen_index = (self._screen_index + 1) % len(st.screens)
-        st.screen_index = self._screen_index
-        chosen = st.screens[self._screen_index]
+        with self._lock:
+            self._screen_index = (self._screen_index + 1) % len(st.screens)
+            idx = self._screen_index
+        st.screen_index = idx
+        chosen = st.screens[idx]
         st.brightness = chosen.level
         st.screen_label = chosen.label
         self._refresh_ui()
@@ -2724,14 +2919,29 @@ class ControlsPanel(BasePanel):
         if tile_id is TileId.WIFI and st.wifi is not None:
             nxt = not st.wifi
             st.wifi = nxt
+            if not nxt:
+                st.networks = []
+                st.wifi_name = None
             self._dispatch_action(lambda v=nxt: (_set_wifi(v), None)[1])
         elif tile_id is TileId.BLUETOOTH and st.bluetooth is not None:
             nxt = not st.bluetooth
             st.bluetooth = nxt
+            if not nxt:
+                st.bt_connected = None
+                st.bt_devices = []
             self._dispatch_action(lambda v=nxt: (_set_bluetooth(v), None)[1])
         elif tile_id is TileId.AIRPLANE and st.airplane is not None:
             nxt = not st.airplane
             st.airplane = nxt
+            if nxt:
+                if st.wifi is not None:
+                    st.wifi = False
+                    st.wifi_name = None
+                    st.networks = []
+                if st.bluetooth is not None:
+                    st.bluetooth = False
+                    st.bt_connected = None
+                    st.bt_devices = []
             self._dispatch_action(lambda v=nxt: (_set_airplane(v), None)[1])
         elif tile_id is TileId.ENERGY_SAVER and st.energy_saver is not None:
             nxt = not st.energy_saver
@@ -2757,10 +2967,14 @@ class ControlsPanel(BasePanel):
             self._detail = kind
             self._detail_opened_at = time.monotonic()
             self._rescan_requested = (kind is DetailKind.WIFI)
+        if self._state is not None and kind in (DetailKind.WIFI, DetailKind.BLUETOOTH):
+            self._state.list_ready = False
+            self._state.list_slow = False
+            self._state.error = None
         self._detail_sig = None
         self._pending = None
         self._refresh_ui()
-        self._wake_event.set()
+        self._wake_service()
 
     def _on_detail_back(self, _button: Gtk.Button) -> None:
         with self._lock:
@@ -2769,7 +2983,7 @@ class ControlsPanel(BasePanel):
         self._detail_sig = None
         self._pending = None
         self._refresh_ui()
-        self._wake_event.set()
+        self._wake_service()
 
     def _on_detail_rescan(self, _button: Gtk.Button) -> None:
         with self._lock:
@@ -2779,18 +2993,44 @@ class ControlsPanel(BasePanel):
             self._state.list_ready = False
             self._state.list_slow = False
             self._state.error = None
+        self._detail_sig = None
         self._refresh_ui()
-        self._wake_event.set()
+        self._wake_service()
 
     def _on_detail_radio_switch(self, _switch: Gtk.Switch, active: bool) -> bool:
         if self._updating_ui or self._state is None:
             return False
         if self._detail is DetailKind.WIFI:
             self._state.wifi = active
+            self._state.error = None
+            if active:
+                self._state.list_ready = False
+                with self._lock:
+                    self._rescan_requested = True
+            else:
+                self._state.networks = []
+                self._state.wifi_name = None
+                self._state.list_ready = True
+                self._state.list_slow = False
+            self._detail_sig = None
             self._dispatch_action(lambda v=active: (_set_wifi(v), None)[1])
+            self._refresh_ui()
         elif self._detail is DetailKind.BLUETOOTH:
             self._state.bluetooth = active
+            self._state.error = None
+            if active:
+                self._state.list_ready = False
+                self._state.list_slow = False
+                with self._lock:
+                    self._detail_opened_at = time.monotonic()
+            else:
+                self._state.bt_devices = []
+                self._state.bt_connected = None
+                self._state.list_ready = True
+                self._state.list_slow = False
+            self._detail_sig = None
             self._dispatch_action(lambda v=active: (_set_bluetooth(v), None)[1])
+            self._refresh_ui()
         return False
 
     def _on_detail_more_settings(self, _button: Gtk.Button) -> None:
