@@ -1,4 +1,4 @@
-"""Orchestrates tray icon, hotkeys, X11 auto-dodge, top strut, autostart, and live popups."""
+"""Orchestrates tray icon, hotkeys, Alt+Tab switcher, X11 auto-dodge, top strut, autostart, and live popups."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import logging
 import os
 import re
 import sys
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import gi
 
@@ -21,6 +21,7 @@ from pillqube.platform.hotkeys import HotkeyManager
 from pillqube.platform.popups import SystemPopupWatcher
 from pillqube.platform.tray import TrayIcon
 from pillqube.platform.x11_window import WindowStateWatcher, set_top_strut
+from pillqube.switcher import WindowSwitcher
 
 logger = logging.getLogger(__name__)
 
@@ -164,7 +165,7 @@ def _build_popup(
 
 
 class PlatformManager:
-    """Coordinates all Batch 1 Linux Mint / X11 background integrations."""
+    """Coordinates Linux Mint / X11 background integrations and the Alt+Tab carousel."""
 
     def __init__(self) -> None:
         self._app_ctx: Optional[Any] = None
@@ -172,12 +173,15 @@ class PlatformManager:
         self._started = False
         self._stopped = False
         self._popups_muted = False
+        self._alt_tab_warned = False
         self._discover_tries = 0
         self._discover_timer: Optional[int] = None
 
+        self._switcher = WindowSwitcher(theme_getter=self._get_theme)
         self._tray = TrayIcon(
             on_toggle_island=self._toggle_island,
             on_open_tab=self._open_tab,
+            on_open_switcher=lambda: self._open_switcher(reverse=False, hold_alt=False),
             on_open_config=self._open_config,
             on_reload_config=self._reload_config,
             on_toggle_popups_mute=self._set_popups_muted,
@@ -219,6 +223,12 @@ class PlatformManager:
         self._sync_from_config()
         self._apply_hotkeys()
         self._apply_top_strut()
+
+    def _get_theme(self) -> config_mod.Theme:
+        cfg = self._config()
+        if cfg is not None and hasattr(cfg, "active_theme"):
+            return cfg.active_theme()
+        return config_mod.Theme()
 
     def _resolve_window(self) -> Optional[Gtk.Window]:
         if self._window is not None:
@@ -281,8 +291,12 @@ class PlatformManager:
         toggle_key = "off"
         search_key = "alt+space"
         shot_key = "ctrl+printscreen"
+        want_alt_tab = False
 
         if cfg is not None:
+            general = getattr(cfg, "general", None)
+            if general is not None:
+                want_alt_tab = getattr(general, "alt_tab", None) is config_mod.Opens.PILLQUBE
             island_cfg = getattr(cfg, "island", None)
             if island_cfg is not None:
                 toggle_key = str(getattr(island_cfg, "key", "off") or "off")
@@ -293,13 +307,52 @@ class PlatformManager:
             if shots_cfg is not None:
                 shot_key = str(getattr(shots_cfg, "key", "ctrl+printscreen") or "off")
 
-        self._hotkeys.apply_bindings(
-            [
-                ("Toggle island", toggle_key, self._toggle_island),
-                ("Search", search_key, lambda: self._open_tab(PanelId.SEARCH)),
-                ("Screenshot area", shot_key, self._trigger_screenshot),
-            ]
-        )
+        bindings: list[tuple[str, str, Callable[[], None]]] = [
+            ("Toggle island", toggle_key, self._toggle_island),
+            ("Search", search_key, lambda: self._open_tab(PanelId.SEARCH)),
+            ("Screenshot area", shot_key, self._trigger_screenshot),
+        ]
+        if want_alt_tab:
+            bindings.append(
+                (
+                    "Window Switcher",
+                    "Alt+Tab",
+                    lambda: self._open_switcher(reverse=False, hold_alt=True),
+                )
+            )
+            bindings.append(
+                (
+                    "Window Switcher (Reverse)",
+                    "<Alt><Shift>ISO_Left_Tab",
+                    lambda: self._open_switcher(reverse=True, hold_alt=True),
+                )
+            )
+
+        failed = self._hotkeys.apply_bindings(bindings)
+        if want_alt_tab and "Window Switcher" in failed and not self._alt_tab_warned:
+            self._alt_tab_warned = True
+            self._notify_alt_tab_conflict()
+        elif want_alt_tab and "Window Switcher" not in failed:
+            self._alt_tab_warned = False
+
+    def _notify_alt_tab_conflict(self) -> None:
+        if self._app_ctx is None:
+            return
+        push = getattr(self._app_ctx, "push_popup", None)
+        if not callable(push):
+            return
+        try:
+            from pillqube.app import PopupKind
+
+            push(
+                PopupKind.note(
+                    "Alt+Tab is in use",
+                    "Disable the desktop's Alt+Tab shortcut in Keyboard Settings to use Pillqube's switcher.",
+                    icon_name="preferences-desktop-keyboard-shortcuts-symbolic",
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("could not push alt+tab conflict popup: %s", exc)
 
     def _apply_top_strut(self) -> None:
         win = self._resolve_window()
@@ -387,6 +440,15 @@ class PlatformManager:
 
     # --- Tray & hotkey actions ---
 
+    def _open_switcher(self, *, reverse: bool = False, hold_alt: bool = True) -> None:
+        if self._stopped:
+            return
+        if self._app_ctx is not None and getattr(self._app_ctx, "is_open", False):
+            collapse = getattr(self._app_ctx, "collapse", None)
+            if callable(collapse):
+                collapse()
+        self._switcher.open_or_cycle(reverse=reverse, hold_alt=hold_alt)
+
     def _toggle_island(self) -> None:
         if self._app_ctx is not None:
             fn = getattr(self._app_ctx, "toggle", None)
@@ -472,6 +534,7 @@ class PlatformManager:
         if self._discover_timer is not None:
             GLib.source_remove(self._discover_timer)
             self._discover_timer = None
+        self._switcher.shutdown()
         if self._window is not None:
             set_top_strut(self._window, 0)
         self._popups.stop()
