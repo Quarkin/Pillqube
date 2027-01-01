@@ -52,7 +52,7 @@ _SAFE_DEVICE_RE = re.compile(r"^[A-Za-z0-9._:\-]+$")
 _DEFAULT_NIGHT_TEMP_K = 4200
 _X11_BRIGHTNESS_MIN = 0.20  # Keep software dimming above pitch-black
 
-# GSettings schema/key candidates for Linux Mint Cinnamon (with GNOME fallbacks)
+# GSettings schema/key candidates for Linux Mint Cinnamon (with GNOME/MATE fallbacks)
 _MAGNIFIER_KEYS: tuple[tuple[str, str], ...] = (
     ("org.cinnamon.desktop.a11y.applications", "screen-magnifier-enabled"),
     ("org.gnome.desktop.a11y.applications", "screen-magnifier-enabled"),
@@ -70,8 +70,14 @@ _BOUNCE_KEYS: tuple[tuple[str, str], ...] = (
     ("org.gnome.desktop.a11y.keyboard", "bouncekeys-enable"),
 )
 _NIGHT_LIGHT_KEYS: tuple[tuple[str, str], ...] = (
+    ("org.cinnamon.settings-daemon.plugins.color", "night-light-enabled"),
+    ("org.cinnamon.settings-daemon.plugins.color", "nightlight-enabled"),
     ("org.gnome.settings-daemon.plugins.color", "night-light-enabled"),
+    ("org.mate.settings-daemon.plugins.color", "night-light-enabled"),
 )
+
+_gsettings_cache_lock = threading.Lock()
+_gsettings_key_cache: dict[tuple[tuple[str, str], ...], Optional[tuple[str, str]]] = {}
 
 
 def _now_ms() -> int:
@@ -1146,7 +1152,7 @@ def _set_bt_connection(address: str, connect: bool) -> Optional[str]:
     return None
 
 
-# --- Energy saver, Night light, Accessibility (powerprofilesctl, redshift, gsettings) ---
+# --- Energy saver, Night light, Accessibility (powerprofilesctl, gsettings, redshift fallback) ---
 
 
 def _probe_energy_saver() -> Optional[bool]:
@@ -1169,11 +1175,25 @@ def _set_energy_saver(enabled: bool) -> None:
 def _find_gsettings_key(candidates: tuple[tuple[str, str], ...]) -> Optional[tuple[str, str]]:
     if not shutil.which("gsettings"):
         return None
+    with _gsettings_cache_lock:
+        if candidates in _gsettings_key_cache:
+            return _gsettings_key_cache[candidates]
+
+    found: Optional[tuple[str, str]] = None
+    had_timeout = False
     for schema, key in candidates:
-        ok, out = _run_cmd(["gsettings", "list-keys", schema])
+        ok, out, timed_out = _run_cmd_status(["gsettings", "list-keys", schema])
+        if timed_out:
+            had_timeout = True
+            continue
         if ok and key in out.splitlines():
-            return (schema, key)
-    return None
+            found = (schema, key)
+            break
+
+    if found is not None or not had_timeout:
+        with _gsettings_cache_lock:
+            _gsettings_key_cache[candidates] = found
+    return found
 
 
 def _read_gsettings_bool(candidates: tuple[tuple[str, str], ...]) -> Optional[bool]:
@@ -1202,19 +1222,24 @@ def _write_gsettings_bool(candidates: tuple[tuple[str, str], ...], value: bool) 
 
 
 def _probe_night_light(redshift_active: bool) -> Optional[bool]:
+    builtin = _read_gsettings_bool(_NIGHT_LIGHT_KEYS)
+    if builtin is not None:
+        return builtin
     if shutil.which("redshift"):
         return redshift_active
-    return _read_gsettings_bool(_NIGHT_LIGHT_KEYS)
+    return None
 
 
-def _set_night_light(enabled: bool) -> bool:
+def _set_night_light(enabled: bool) -> Optional[str]:
+    if _write_gsettings_bool(_NIGHT_LIGHT_KEYS, enabled):
+        return None
     if shutil.which("redshift"):
         if enabled:
-            _run_cmd(["redshift", "-P", "-O", str(_DEFAULT_NIGHT_TEMP_K)])
+            ok, _ = _run_cmd(["redshift", "-P", "-O", str(_DEFAULT_NIGHT_TEMP_K)])
         else:
-            _run_cmd(["redshift", "-x"])
-        return True
-    return _write_gsettings_bool(_NIGHT_LIGHT_KEYS, enabled)
+            ok, _ = _run_cmd(["redshift", "-x"])
+        return None if ok else "Couldn't toggle Night light"
+    return "Couldn't toggle Night light"
 
 
 def _probe_access() -> AccessState:
@@ -2950,9 +2975,10 @@ class ControlsPanel(BasePanel):
         elif tile_id is TileId.NIGHT_LIGHT and st.night_light is not None:
             nxt = not st.night_light
             st.night_light = nxt
+            st.error = None
             with self._lock:
                 self._night_redshift_on = nxt
-            self._dispatch_action(lambda v=nxt: (_set_night_light(v), None)[1])
+            self._dispatch_action(lambda v=nxt: _set_night_light(v))
         elif tile_id is TileId.MIC and st.mic_muted is not None:
             nxt_muted = not st.mic_muted
             st.mic_muted = nxt_muted
