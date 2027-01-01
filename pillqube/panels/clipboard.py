@@ -1,4 +1,4 @@
-"""Clipboard panel: history strip, search, pins, thumbnails, drag-out, and X11 watcher."""
+"""Clipboard panel: history strip, keyring sealing, search, pins, drag-out, preview, and X11 watcher."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from enum import Enum
 import hashlib
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -56,6 +57,10 @@ DANGER = Rgba(0xFF, 0x45, 0x3A, 0xFF)
 ON_ACCENT = Rgba(0x10, 0x10, 0x12, 0xFF)
 
 _PLAIN_PNG_RE = re.compile(r"^[A-Za-z0-9_-]+\.png$")
+_PRIVATE_HINTS: tuple[str, ...] = (
+    "x-kde-passwordManagerHint",
+    "org.nspasteboard.ConcealedType",
+)
 _TERMINAL_CLASSES: frozenset[str] = frozenset(
     (
         "gnome-terminal",
@@ -91,6 +96,12 @@ def _now_unix_ms() -> int:
 
 def _tick_ms() -> int:
     return time.monotonic_ns() // 1_000_000
+
+
+def _clear_children(container: Gtk.Container) -> None:
+    for child in container.get_children():
+        container.remove(child)
+        child.destroy()
 
 
 def _clipboard_dir() -> Path:
@@ -201,8 +212,16 @@ class ClipItem:
         if image_hash is not None and not isinstance(image_hash, str):
             image_hash = None
 
-        pinned = bool(raw.get("pinned", False)) if isinstance(raw.get("pinned", False), bool) else False
-        private = bool(raw.get("private", False)) if isinstance(raw.get("private", False), bool) else False
+        pinned = (
+            bool(raw.get("pinned", False))
+            if isinstance(raw.get("pinned", False), bool)
+            else False
+        )
+        private = (
+            bool(raw.get("private", False))
+            if isinstance(raw.get("private", False), bool)
+            else False
+        )
         at_raw = raw.get("at_ms", 0)
         at_ms = at_raw if (isinstance(at_raw, int) and not isinstance(at_raw, bool)) else 0
         app = raw.get("app")
@@ -283,12 +302,7 @@ def prune_images(
     entries: list[tuple[str, int, bool, int]],
     max_bytes: int,
 ) -> list[str]:
-    """Return filenames to delete so total image storage stays within ``max_bytes``.
-
-    ``entries`` contains ``(filename, byte_size, pinned, at_ms)``. Oldest
-    unpinned images are removed first; pinned images stay unless untouched space
-    is impossible (never deletes pinned images).
-    """
+    """Return filenames to delete so total image storage stays within ``max_bytes``."""
     total = sum(size for _, size, _, _ in entries)
     if total <= max_bytes:
         return []
@@ -410,6 +424,43 @@ def _save_skip_apps_toml(skip_apps: list[str]) -> bool:
         return False
 
 
+def _decode_png_bytes(raw_bytes: bytes) -> Optional[GdkPixbuf.Pixbuf]:
+    if not raw_bytes:
+        return None
+    loader = GdkPixbuf.PixbufLoader.new_with_type("png")
+    closed = False
+    try:
+        loader.write(raw_bytes)
+        loader.close()
+        closed = True
+        return loader.get_pixbuf()
+    except GLib.Error:
+        return None
+    finally:
+        if not closed:
+            try:
+                loader.close()
+            except GLib.Error:
+                pass
+
+
+def _load_image_pixbuf(image_file: str) -> Optional[GdkPixbuf.Pixbuf]:
+    """Read a flat PNG inside ``images/`` (plain or keyring-sealed) into a Pixbuf."""
+    if not plain_name(image_file):
+        return None
+    path = _images_dir() / image_file
+    if not path.is_file():
+        return None
+    try:
+        raw_bytes = kept.read(path)
+    except kept.SealedFileError as exc:
+        logger.warning("clipboard image %s is sealed and locked: %s", image_file, exc)
+        return None
+    except OSError:
+        return None
+    return _decode_png_bytes(raw_bytes)
+
+
 # --- History store ---
 
 
@@ -431,14 +482,23 @@ class ClipStore:
                 parsed.append(item)
         return cls(max_items=max_items, items=parsed)
 
-    def save(self, path: Path) -> None:
-        # Private items stay in memory unless a sealed storage backend is active.
-        try:
-            public_items = [item.to_dict() for item in self.items if not item.private]
-            kept.save(path, public_items)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("clipboard save failed: %s", exc)
-            raise
+    @classmethod
+    def try_load_items(cls, path: Path) -> list[ClipItem]:
+        raw = kept.try_load(path, list, expected_type=list)
+        parsed: list[ClipItem] = []
+        for entry in raw:
+            item = ClipItem.from_dict(entry)
+            if item is not None:
+                parsed.append(item)
+        return parsed
+
+    def save(self, path: Path, *, seal: bool = False) -> None:
+        # Only persist private items when the payload is actually encrypted.
+        if seal:
+            entries = [item.to_dict() for item in self.items]
+        else:
+            entries = [item.to_dict() for item in self.items if not item.private]
+        kept.save(path, entries, seal=seal)
 
     def set_max(self, max_items: int) -> list[str]:
         self.max_items = max(1, int(max_items))
@@ -534,7 +594,6 @@ class ClipStore:
                 else:
                     continue
             out.append(item)
-        # Pinned items sit gently at the front while keeping recency order inside each group.
         return [it for it in out if it.pinned] + [it for it in out if not it.pinned]
 
 
@@ -617,8 +676,6 @@ def _rounded_rect(
     h: float,
     radius: float,
 ) -> None:
-    import math
-
     if w <= 0 or h <= 0:
         return
     r = max(0.0, min(radius, w / 2.0, h / 2.0))
@@ -658,7 +715,7 @@ def _uris_to_local_paths(uris: list[str]) -> list[str]:
 
 
 class ClipPanel(BasePanel):
-    """GTK 3 clipboard history tab with X11 owner-change watching and drag-out."""
+    """GTK 3 clipboard history tab with keyring sealing, X11 owner-change watching, and drag-out."""
 
     panel_id = PanelId.CLIPBOARD
 
@@ -671,7 +728,8 @@ class ClipPanel(BasePanel):
         self._paste_on_click: bool = cfg.paste_on_click
         self._skip_apps: list[str] = list(cfg.skip_apps)
 
-        self._store = ClipStore.load(_history_path(), self._max_items)
+        self._store_locked: bool = False
+        self._store: ClipStore = self._load_initial_store()
         self._next_id = self._compute_next_id()
         self._tab: Optional[ClipKind] = None
         self._paused: bool = False
@@ -679,6 +737,8 @@ class ClipPanel(BasePanel):
         self._last_save_ms: int = 0
         self._clear_armed_ms: Optional[int] = None
         self._search_focused: bool = False
+        self._menu_open: bool = False
+        self._pressed_card_id: Optional[int] = None
         self._stopped: bool = False
 
         self._thumbs: dict[int, GdkPixbuf.Pixbuf] = {}
@@ -710,6 +770,69 @@ class ClipPanel(BasePanel):
     def _theme(self) -> config_mod.Theme:
         cfg = getattr(self.app, "config", None)
         return cfg.active_theme() if cfg is not None else config_mod.Theme()
+
+    def _load_initial_store(self) -> ClipStore:
+        path = _history_path()
+        try:
+            items = ClipStore.try_load_items(path)
+            self._store_locked = False
+            return ClipStore(max_items=self._max_items, items=items)
+        except kept.SealedFileError as exc:
+            logger.warning("clipboard history is sealed and locked: %s", exc)
+            self._store_locked = True
+            return ClipStore(max_items=self._max_items, items=[])
+        except (OSError, ValueError) as exc:
+            logger.debug("reading %s failed: %s", path, exc)
+            if kept.is_damaged(exc):
+                try:
+                    kept.put_aside(path)
+                except OSError:
+                    pass
+            self._store_locked = False
+            return ClipStore(max_items=self._max_items, items=[])
+
+    def _try_unlock_store(self) -> bool:
+        if not self._store_locked:
+            return True
+        path = _history_path()
+        try:
+            loaded_items = ClipStore.try_load_items(path)
+        except kept.SealedFileError:
+            return False
+        except (OSError, ValueError) as exc:
+            if kept.is_damaged(exc):
+                try:
+                    kept.put_aside(path)
+                except OSError:
+                    pass
+            self._store_locked = False
+            return True
+
+        session_items = list(self._store.items)
+        used_ids = {it.id for it in loaded_items}
+        next_free = max(used_ids, default=0) + 1
+        old_thumbs = dict(self._thumbs)
+        new_thumbs: dict[int, GdkPixbuf.Pixbuf] = {}
+
+        merged_store = ClipStore(max_items=self._max_items, items=loaded_items)
+        for s_item in reversed(session_items):
+            old_id = s_item.id
+            if s_item.id in used_ids:
+                s_item.id = next_free
+                next_free += 1
+            used_ids.add(s_item.id)
+            merged_store.add(s_item)
+            if old_id in old_thumbs:
+                new_thumbs[s_item.id] = old_thumbs[old_id]
+
+        self._store = merged_store
+        self._thumbs = new_thumbs
+        self._store_locked = False
+        self._next_id = self._compute_next_id()
+        if session_items:
+            self._dirty = True
+            self._schedule_save()
+        return True
 
     def _compute_next_id(self) -> int:
         highest = max((item.id for item in self._store.items), default=0)
@@ -782,7 +905,7 @@ class ClipPanel(BasePanel):
                 except Exception:  # noqa: BLE001
                     continue
 
-            is_private = "x-kde-passwordManagerHint" in target_names
+            is_private = any(hint in target_names for hint in _PRIVATE_HINTS)
             if is_private and not self._capture_private:
                 return
 
@@ -842,8 +965,8 @@ class ClipPanel(BasePanel):
     ) -> None:
         if self._stopped or seq != self._capture_seq or pixbuf is None:
             return
-        # Never write unsealed private images to disk.
-        if is_private:
+        # Never store private images unsealed (or while the keyring is locked).
+        if is_private and (not kept.has_sealer() or self._store_locked):
             return
         try:
             ok, png_bytes = pixbuf.save_to_bufferv("png", [], [])
@@ -853,20 +976,28 @@ class ClipPanel(BasePanel):
         if not ok or not png_bytes or len(png_bytes) > MAX_IMAGE_BYTES:
             return
 
-        img_hash = hashlib.sha256(png_bytes).hexdigest()
+        raw_png = bytes(png_bytes)
+        img_hash = hashlib.sha256(raw_png).hexdigest()
+        img_dir = _images_dir()
         item_id = self._next_id
+        while (img_dir / f"{item_id}.png").exists():
+            item_id += 1
         img_name = f"{item_id}.png"
-        target_path = _images_dir() / img_name
+        target_path = img_dir / img_name
         try:
-            kept.write_plain(target_path, bytes(png_bytes))
-            os.chmod(target_path, 0o600)
+            kept.write(target_path, raw_png, seal=is_private)
+        except kept.SealedFileError as exc:
+            logger.warning("skipping private image (keyring unavailable): %s", exc)
+            return
         except OSError as exc:
             logger.debug("clipboard image save failed: %s", exc)
             return
 
-        thumb = _scale_thumb(pixbuf, THUMB_PX)
-        if thumb is not None:
-            self._cache_thumb(item_id, thumb)
+        self._next_id = item_id + 1
+        if not is_private:
+            thumb = _scale_thumb(pixbuf, THUMB_PX)
+            if thumb is not None:
+                self._cache_thumb(item_id, thumb)
 
         item = ClipItem(
             id=item_id,
@@ -874,10 +1005,10 @@ class ClipPanel(BasePanel):
             image_file=img_name,
             image_hash=img_hash,
             at_ms=_now_unix_ms(),
-            private=False,
+            private=is_private,
             app=app_name,
         )
-        self._commit_item(item)
+        self._commit_item(item, advance_id=False)
 
     def _handle_text(
         self,
@@ -900,12 +1031,16 @@ class ClipPanel(BasePanel):
         )
         self._commit_item(item)
 
-    def _commit_item(self, item: ClipItem) -> None:
-        self._next_id += 1
+    def _commit_item(self, item: ClipItem, *, advance_id: bool = True) -> None:
+        if advance_id:
+            self._next_id += 1
+        else:
+            self._next_id = max(self._next_id, item.id + 1)
         dropped = self._store.add(item)
-        self._delete_image_files(dropped)
-        self._prune_image_dir()
-        if not item.private:
+        if not self._store_locked:
+            self._delete_image_files(dropped)
+            self._prune_image_dir()
+        if not item.private or kept.has_sealer():
             self._dirty = True
             self._schedule_save()
         if self._is_open and self._widget is not None:
@@ -916,7 +1051,7 @@ class ClipPanel(BasePanel):
     # --- Storage & thumbnail cache ---
 
     def _schedule_save(self) -> None:
-        if not self._dirty or self._stopped:
+        if not self._dirty or self._stopped or self._store_locked:
             return
         elapsed = _tick_ms() - self._last_save_ms
         if elapsed >= SAVE_EVERY_MS:
@@ -935,14 +1070,18 @@ class ClipPanel(BasePanel):
         if self._save_timer is not None:
             GLib.source_remove(self._save_timer)
             self._save_timer = None
-        if not self._dirty:
+        if not self._dirty or self._store_locked:
             return
+        path = _history_path()
+        use_seal = kept.has_sealer() or kept.is_sealed_file(path)
         try:
-            self._store.save(_history_path())
+            self._store.save(path, seal=use_seal)
             self._dirty = False
             self._last_save_ms = _tick_ms()
-        except Exception:  # noqa: BLE001
-            pass
+        except kept.SealedFileError as exc:
+            logger.warning("clipboard save skipped (keyring locked): %s", exc)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("clipboard save failed: %s", exc)
 
     def _delete_image_files(self, filenames: list[str]) -> None:
         base = _images_dir()
@@ -955,6 +1094,8 @@ class ClipPanel(BasePanel):
                 pass
 
     def _prune_image_dir(self) -> None:
+        if self._store_locked:
+            return
         base = _images_dir()
         entries: list[tuple[str, int, bool, int]] = []
         for item in self._store.items:
@@ -972,6 +1113,7 @@ class ClipPanel(BasePanel):
                 if item.image_file == name:
                     self._store.remove(item.id)
                     self._thumbs.pop(item.id, None)
+                    self._dirty = True
             try:
                 (base / name).unlink(missing_ok=True)
             except OSError:
@@ -984,21 +1126,15 @@ class ClipPanel(BasePanel):
         self._thumbs[item_id] = pixbuf
 
     def _get_thumb(self, item: ClipItem) -> Optional[GdkPixbuf.Pixbuf]:
-        if item.kind is not ClipKind.IMAGE or not item.image_file:
+        if item.kind is not ClipKind.IMAGE or item.private or not item.image_file:
             return None
         cached = self._thumbs.get(item.id)
         if cached is not None:
             return cached
-        if not plain_name(item.image_file):
+        raw = _load_image_pixbuf(item.image_file)
+        if raw is None:
             return None
-        path = _images_dir() / item.image_file
-        if not path.is_file():
-            return None
-        try:
-            raw = GdkPixbuf.Pixbuf.new_from_file(str(path))
-            thumb = _scale_thumb(raw, THUMB_PX)
-        except GLib.Error:
-            return None
+        thumb = _scale_thumb(raw, THUMB_PX)
         if thumb is not None:
             self._cache_thumb(item.id, thumb)
         return thumb
@@ -1041,9 +1177,8 @@ class ClipPanel(BasePanel):
                 self._clipboard.store()
                 copied = True
             elif item.kind is ClipKind.IMAGE and item.image_file and plain_name(item.image_file):
-                img_path = _images_dir() / item.image_file
-                if img_path.is_file():
-                    pixbuf = GdkPixbuf.Pixbuf.new_from_file(str(img_path))
+                pixbuf = _load_image_pixbuf(item.image_file)
+                if pixbuf is not None:
                     self._clipboard.set_image(pixbuf)
                     self._clipboard.store()
                     copied = True
@@ -1066,13 +1201,12 @@ class ClipPanel(BasePanel):
         if not copied:
             return False
 
-        # Bump copied item to the top of history.
         for idx, existing in enumerate(self._store.items):
             if existing.id == item_id:
                 bumped = self._store.items.pop(idx)
                 bumped.at_ms = _now_unix_ms()
                 self._store.items.insert(0, bumped)
-                if not bumped.private:
+                if not bumped.private or kept.has_sealer():
                     self._dirty = True
                     self._schedule_save()
                 break
@@ -1331,6 +1465,8 @@ class ClipPanel(BasePanel):
     def on_open(self) -> None:
         super().on_open()
         self._sync_cfg()
+        if self._store_locked:
+            self._try_unlock_store()
         self._theme_sig = None
         self._apply_css()
         self._strip_sig = None
@@ -1341,11 +1477,11 @@ class ClipPanel(BasePanel):
         super().on_close()
         self._release_search_focus()
         self._cancel_clear_arm()
+        self._pressed_card_id = None
         self._save_now()
 
     def on_rest(self) -> None:
         if not self._is_open:
-            # Release decoded thumbnails while closed to keep idle memory low.
             self._thumbs.clear()
 
     def on_event(self, event_name: str, payload: Any = None) -> None:
@@ -1358,9 +1494,9 @@ class ClipPanel(BasePanel):
                 self._refresh_strip()
 
     def holds_open(self) -> bool:
-        return self._search_focused or (
-            self._widget is not None and self._search_entry.has_focus()
-        )
+        if self._menu_open or self._search_focused:
+            return True
+        return self._widget is not None and self._search_entry.has_focus()
 
     def shutdown(self) -> None:
         self._stopped = True
@@ -1394,9 +1530,11 @@ class ClipPanel(BasePanel):
         if cfg.max_items != self._max_items:
             self._max_items = max(1, cfg.max_items)
             dropped = self._store.set_max(self._max_items)
-            self._delete_image_files(dropped)
-            self._dirty = True
-            self._schedule_save()
+            if dropped:
+                if not self._store_locked:
+                    self._delete_image_files(dropped)
+                self._dirty = True
+                self._schedule_save()
 
     # --- UI updates ---
 
@@ -1429,6 +1567,7 @@ class ClipPanel(BasePanel):
             child = self._clear_btn.get_child()
             if child is not None:
                 self._clear_btn.remove(child)
+                child.destroy()
             c_ctx = self._clear_btn.get_style_context()
             if armed:
                 c_ctx.remove_class("pq-clip-icon-btn")
@@ -1452,15 +1591,19 @@ class ClipPanel(BasePanel):
 
         if not shown:
             self._strip_sig = ()
-            for child in self._strip_box.get_children():
-                self._strip_box.remove(child)
+            _clear_children(self._strip_box)
             self._strip_scroll.hide()
-            if query.strip():
+            if self._store_locked and not query.strip():
+                self._empty_title.set_text("Clipboard history is locked")
+                self._empty_sub.set_text("Unlock your keyring and reopen this tab to restore it")
+            elif query.strip():
                 self._empty_title.set_text("No matches")
                 self._empty_sub.set_text("Try another word, or another tab")
             else:
                 self._empty_title.set_text("Nothing copied yet")
-                self._empty_sub.set_text("Copy text, links, pictures or files and they show up here")
+                self._empty_sub.set_text(
+                    "Copy text, links, pictures or files and they show up here"
+                )
             self._empty_box.show()
             return
 
@@ -1471,15 +1614,17 @@ class ClipPanel(BasePanel):
         sig = (
             self._tab,
             query,
-            tuple((it.id, it.pinned, relative_time(now_ms, it.at_ms), it.app) for it in shown),
+            self._store_locked,
+            tuple(
+                (it.id, it.pinned, it.private, relative_time(now_ms, it.at_ms), it.app)
+                for it in shown
+            ),
         )
         if sig == self._strip_sig:
             return
         self._strip_sig = sig
 
-        for child in self._strip_box.get_children():
-            self._strip_box.remove(child)
-
+        _clear_children(self._strip_box)
         for item in shown:
             self._strip_box.pack_start(self._build_card(item, now_ms), False, False, 0)
         self._strip_box.show_all()
@@ -1498,16 +1643,19 @@ class ClipPanel(BasePanel):
         body_evt.add_events(
             Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK
         )
+        body_evt.connect("button-press-event", self._on_card_button_press, item)
         body_evt.connect("button-release-event", self._on_card_clicked, item.id)
 
-        # Configure drag-out source
-        if item.kind in (ClipKind.TEXT, ClipKind.LINK):
-            body_evt.drag_source_set(Gdk.ModifierType.BUTTON1_MASK, [], Gdk.DragAction.COPY)
-            body_evt.drag_source_add_text_targets()
-        else:
-            body_evt.drag_source_set(Gdk.ModifierType.BUTTON1_MASK, [], Gdk.DragAction.COPY)
-            body_evt.drag_source_add_uri_targets()
-        body_evt.connect("drag-data-get", self._on_card_drag_get, item)
+        # Never expose private items via drag-and-drop URIs or text.
+        if not item.private:
+            if item.kind in (ClipKind.TEXT, ClipKind.LINK):
+                body_evt.drag_source_set(Gdk.ModifierType.BUTTON1_MASK, [], Gdk.DragAction.COPY)
+                body_evt.drag_source_add_text_targets()
+            else:
+                body_evt.drag_source_set(Gdk.ModifierType.BUTTON1_MASK, [], Gdk.DragAction.COPY)
+                body_evt.drag_source_add_uri_targets()
+            body_evt.connect("drag-begin", self._on_card_drag_begin)
+            body_evt.connect("drag-data-get", self._on_card_drag_get, item)
 
         content = self._build_card_body(item)
         body_evt.add(content)
@@ -1543,9 +1691,7 @@ class ClipPanel(BasePanel):
         pin_btn.set_focus_on_click(False)
         pin_btn.get_style_context().add_class("pq-clip-icon-btn")
         pin_btn.set_tooltip_text("Unpin" if item.pinned else "Pin")
-        pin_img = Gtk.Image.new_from_icon_name(
-            "view-pin-symbolic", Gtk.IconSize.MENU
-        )
+        pin_img = Gtk.Image.new_from_icon_name("view-pin-symbolic", Gtk.IconSize.MENU)
         pin_img.set_pixel_size(11)
         if item.pinned:
             pin_img.get_style_context().add_class("pq-clip-accent-icon")
@@ -1573,13 +1719,41 @@ class ClipPanel(BasePanel):
         return card
 
     def _build_card_body(self, item: ClipItem) -> Gtk.Widget:
+        if item.private:
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            box.set_margin_start(10)
+            box.set_margin_end(10)
+            box.set_margin_top(10)
+            box.set_margin_bottom(4)
+            lock = Gtk.Image.new_from_icon_name("changes-prevent-symbolic", Gtk.IconSize.MENU)
+            lock.set_halign(Gtk.Align.START)
+            lock.get_style_context().add_class("pq-clip-accent-icon")
+            dots = Gtk.Label(label="\u2022" * 8)
+            dots.set_xalign(0.0)
+            dots.get_style_context().add_class("pq-clip-dots")
+            label_text = (
+                "Hidden picture. Click to copy it again."
+                if item.kind is ClipKind.IMAGE
+                else "Hidden (password). Click to copy it again."
+            )
+            hint = Gtk.Label(label=label_text)
+            hint.set_xalign(0.0)
+            hint.set_line_wrap(True)
+            hint.get_style_context().add_class("pq-clip-sub")
+            box.pack_start(lock, False, False, 0)
+            box.pack_start(dots, False, False, 0)
+            box.pack_start(hint, False, False, 0)
+            return box
+
         if item.kind is ClipKind.IMAGE:
             thumb = self._get_thumb(item)
             if thumb is None:
                 box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
                 box.set_valign(Gtk.Align.CENTER)
                 box.set_halign(Gtk.Align.CENTER)
-                img = Gtk.Image.new_from_icon_name("image-x-generic-symbolic", Gtk.IconSize.LARGE_TOOLBAR)
+                img = Gtk.Image.new_from_icon_name(
+                    "image-x-generic-symbolic", Gtk.IconSize.LARGE_TOOLBAR
+                )
                 box.pack_start(img, False, False, 0)
                 return box
             area = Gtk.DrawingArea()
@@ -1595,22 +1769,6 @@ class ClipPanel(BasePanel):
         box.set_margin_end(10)
         box.set_margin_top(10)
         box.set_margin_bottom(4)
-
-        if item.private and item.kind in (ClipKind.TEXT, ClipKind.LINK):
-            lock = Gtk.Image.new_from_icon_name("changes-prevent-symbolic", Gtk.IconSize.MENU)
-            lock.set_halign(Gtk.Align.START)
-            lock.get_style_context().add_class("pq-clip-accent-icon")
-            dots = Gtk.Label(label="\u2022" * 8)
-            dots.set_xalign(0.0)
-            dots.get_style_context().add_class("pq-clip-dots")
-            hint = Gtk.Label(label="Hidden (password). Click to copy it again.")
-            hint.set_xalign(0.0)
-            hint.set_line_wrap(True)
-            hint.get_style_context().add_class("pq-clip-sub")
-            box.pack_start(lock, False, False, 0)
-            box.pack_start(dots, False, False, 0)
-            box.pack_start(hint, False, False, 0)
-            return box
 
         if item.kind is ClipKind.TEXT:
             preview = (item.text or "").strip()[:PREVIEW_CHARS]
@@ -1693,7 +1851,6 @@ class ClipPanel(BasePanel):
         if pw <= 0.0 or ph <= 0.0:
             return False
 
-        # Cover-fit thumbnail inside rounded card frame.
         scale = max(alloc_w / pw, alloc_h / ph)
         draw_w = pw * scale
         draw_h = ph * scale
@@ -1709,6 +1866,68 @@ class ClipPanel(BasePanel):
         cr.paint()
         cr.restore()
         return False
+
+    # --- Preview & context menu ---
+
+    def _preview_target(self, item: ClipItem) -> tuple[Optional[Path], list[Path]]:
+        if item.private:
+            return (None, [])
+        if item.kind is ClipKind.IMAGE and item.image_file and plain_name(item.image_file):
+            target = _images_dir() / item.image_file
+            return (target, [target]) if target.is_file() else (None, [])
+        if item.kind is ClipKind.FILES and item.files:
+            existing = [Path(p) for p in item.files if Path(p).exists()]
+            return (existing[0], existing) if existing else (None, [])
+        return (None, [])
+
+    def _open_preview(self, item: ClipItem) -> None:
+        target, siblings = self._preview_target(item)
+        if target is None:
+            return
+        try:
+            from pillqube.preview import preview_file
+
+            preview_file(target, siblings=siblings, theme=self._theme())
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("could not open preview: %s", exc)
+
+    def _show_card_menu(self, event: Gdk.EventButton, item: ClipItem) -> None:
+        menu = Gtk.Menu()
+
+        copy_item = Gtk.MenuItem(label="Copy")
+        copy_item.connect("activate", lambda _w, iid=item.id: self._activate_card(iid))
+        menu.append(copy_item)
+
+        target, _sibs = self._preview_target(item)
+        if target is not None:
+            prv_item = Gtk.MenuItem(label="Quick Preview")
+            prv_item.connect("activate", lambda _w, it=item: self._open_preview(it))
+            menu.append(prv_item)
+
+        pin_item = Gtk.MenuItem(label="Unpin" if item.pinned else "Pin")
+        pin_item.connect(
+            "activate",
+            lambda _w, iid=item.id, p=(not item.pinned): self._on_pin_clicked(None, iid, p),
+        )
+        menu.append(pin_item)
+
+        if item.app:
+            skip_item = Gtk.MenuItem(label=f"Ignore future copies from {item.app}")
+            skip_item.connect(
+                "activate", lambda _w, iid=item.id: self._on_skip_app_clicked(None, iid)
+            )
+            menu.append(skip_item)
+
+        menu.append(Gtk.SeparatorMenuItem())
+
+        del_item = Gtk.MenuItem(label="Delete")
+        del_item.connect("activate", lambda _w, iid=item.id: self._on_delete_clicked(None, iid))
+        menu.append(del_item)
+
+        self._menu_open = True
+        menu.connect("deactivate", lambda _m: setattr(self, "_menu_open", False))
+        menu.show_all()
+        menu.popup_at_pointer(event)
 
     # --- Helpers ---
 
@@ -1740,6 +1959,16 @@ class ClipPanel(BasePanel):
         self._sync_header()
         return False
 
+    def _activate_card(self, item_id: int) -> None:
+        self._release_search_focus()
+        if self._copy_back(item_id):
+            self._strip_sig = None
+            self._refresh_strip()
+            if self._paste_on_click and shutil.which("xdotool"):
+                if hasattr(self.app, "collapse"):
+                    self.app.collapse()
+                run_background(_send_paste_to_active_window)
+
     # --- Widget callbacks ---
 
     def _on_tab_clicked(self, _button: Gtk.Button, kind: Optional[ClipKind]) -> None:
@@ -1763,10 +1992,11 @@ class ClipPanel(BasePanel):
 
         self._cancel_clear_arm()
         dropped = self._store.clear_unpinned()
-        self._delete_image_files(dropped)
+        if not self._store_locked:
+            self._delete_image_files(dropped)
+            self._dirty = True
+            self._save_now()
         self._thumbs.clear()
-        self._dirty = True
-        self._save_now()
         self._strip_sig = None
         self._sync_header()
         self._refresh_strip()
@@ -1799,9 +2029,9 @@ class ClipPanel(BasePanel):
         if adj is None:
             return False
         delta = 0.0
-        if event.direction == Gdk.ScrollDirection.UP or event.direction == Gdk.ScrollDirection.LEFT:
+        if event.direction in (Gdk.ScrollDirection.UP, Gdk.ScrollDirection.LEFT):
             delta = -WHEEL_STEP_PX
-        elif event.direction == Gdk.ScrollDirection.DOWN or event.direction == Gdk.ScrollDirection.RIGHT:
+        elif event.direction in (Gdk.ScrollDirection.DOWN, Gdk.ScrollDirection.RIGHT):
             delta = WHEEL_STEP_PX
         elif event.direction == Gdk.ScrollDirection.SMOOTH:
             ok, dx, dy = event.get_scroll_deltas()
@@ -1811,9 +2041,25 @@ class ClipPanel(BasePanel):
         if delta == 0.0:
             return False
         limit = max(0.0, adj.get_upper() - adj.get_page_size())
-        target = max(0.0, min(limit, adj.get_value() + delta))
-        adj.set_value(target)
+        adj.set_value(max(0.0, min(limit, adj.get_value() + delta)))
         return True
+
+    def _on_card_button_press(
+        self,
+        _widget: Gtk.Widget,
+        event: Gdk.EventButton,
+        item: ClipItem,
+    ) -> bool:
+        if event.button == 3:
+            self._pressed_card_id = None
+            self._show_card_menu(event, item)
+            return True
+        if event.button == 1:
+            self._pressed_card_id = item.id
+        return False
+
+    def _on_card_drag_begin(self, _widget: Gtk.Widget, _ctx: Gdk.DragContext) -> None:
+        self._pressed_card_id = None
 
     def _on_card_clicked(
         self,
@@ -1821,16 +2067,10 @@ class ClipPanel(BasePanel):
         event: Gdk.EventButton,
         item_id: int,
     ) -> bool:
-        if event.button != 1:
+        if event.button != 1 or self._pressed_card_id != item_id:
             return False
-        self._release_search_focus()
-        if self._copy_back(item_id):
-            self._strip_sig = None
-            self._refresh_strip()
-            if self._paste_on_click and shutil.which("xdotool"):
-                if hasattr(self.app, "collapse"):
-                    self.app.collapse()
-                run_background(_send_paste_to_active_window)
+        self._pressed_card_id = None
+        self._activate_card(item_id)
         return True
 
     def _on_card_drag_get(
@@ -1842,6 +2082,8 @@ class ClipPanel(BasePanel):
         _time: int,
         item: ClipItem,
     ) -> None:
+        if item.private:
+            return
         if item.kind in (ClipKind.TEXT, ClipKind.LINK):
             selection.set_text(item.text or "", -1)
         elif item.kind is ClipKind.FILES:
@@ -1855,27 +2097,29 @@ class ClipPanel(BasePanel):
                 selection.set_uris(uris)
         elif item.kind is ClipKind.IMAGE and item.image_file and plain_name(item.image_file):
             img_path = _images_dir() / item.image_file
-            if img_path.is_file():
+            if img_path.is_file() and not kept.is_sealed_file(img_path):
                 selection.set_uris([img_path.as_uri()])
 
-    def _on_pin_clicked(self, _button: Gtk.Button, item_id: int, pin_on: bool) -> None:
+    def _on_pin_clicked(self, _button: Any, item_id: int, pin_on: bool) -> None:
         if self._store.pin(item_id, pin_on):
-            self._dirty = True
-            self._schedule_save()
+            if not self._store_locked:
+                self._dirty = True
+                self._schedule_save()
             self._strip_sig = None
             self._refresh_strip()
 
-    def _on_delete_clicked(self, _button: Gtk.Button, item_id: int) -> None:
+    def _on_delete_clicked(self, _button: Any, item_id: int) -> None:
         dropped = self._store.remove(item_id)
-        if dropped:
+        if dropped and not self._store_locked:
             self._delete_image_files([dropped])
         self._thumbs.pop(item_id, None)
-        self._dirty = True
-        self._schedule_save()
+        if not self._store_locked:
+            self._dirty = True
+            self._schedule_save()
         self._strip_sig = None
         self._refresh_strip()
 
-    def _on_skip_app_clicked(self, _button: Gtk.Button, item_id: int) -> None:
+    def _on_skip_app_clicked(self, _button: Any, item_id: int) -> None:
         item = next((it for it in self._store.items if it.id == item_id), None)
         if item is None or not item.app:
             return
@@ -1886,7 +2130,6 @@ class ClipPanel(BasePanel):
                 if hasattr(self.app, "reload_config"):
                     self.app.reload_config()
 
-        # Remove unpinned items from that app.
         dropped_files: list[str] = []
         for existing in list(self._store.items):
             if not existing.pinned and existing.app == app_name:
@@ -1894,8 +2137,9 @@ class ClipPanel(BasePanel):
                 if removed_file:
                     dropped_files.append(removed_file)
                 self._thumbs.pop(existing.id, None)
-        self._delete_image_files(dropped_files)
-        self._dirty = True
-        self._schedule_save()
+        if not self._store_locked:
+            self._delete_image_files(dropped_files)
+            self._dirty = True
+            self._schedule_save()
         self._strip_sig = None
         self._refresh_strip()
