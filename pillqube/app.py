@@ -6,13 +6,10 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 import gc
-import json
 import logging
 import os
 from pathlib import Path
-import re
 import signal
-import sys
 import time
 from typing import Any, Callable, Optional
 
@@ -21,7 +18,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
+from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango
 
 import cairo
 
@@ -32,15 +29,14 @@ from pillqube.core import layout
 from pillqube.core.constants import (
     APP_NAME,
     APP_SLUG,
-    CONFIG_DIR,
     CONFIG_FILE,
-    PANELS_VERSION,
     PanelId,
     REST_DELAY_SECONDS,
     ensure_dirs,
 )
 from pillqube.panels.base import BasePanel
 from pillqube.ui_fx import (
+    OMEGA_DOT,
     OMEGA_MORPH,
     OMEGA_POPUP,
     Spring,
@@ -54,8 +50,6 @@ logger = logging.getLogger(__name__)
 POLL_MS = 120
 FRAME_MS = 16
 EQ_FRAME_MS = 90
-CONFIG_RETRY_MS = 2000
-COUNTDOWN_MS = 1000
 DEFAULT_POPUP_DURATION_MS = 1500
 NOTCH_EAR_PX = 12.0
 
@@ -75,12 +69,6 @@ class Presence(str, Enum):
 
     def blocks_island(self) -> bool:
         return self in (Presence.HIDDEN, Presence.FULLSCREEN_CLOCK)
-
-
-class ToggleDecision(str, Enum):
-    EXPAND = "expand"
-    COLLAPSE = "collapse"
-    IGNORE = "ignore"
 
 
 @dataclass(frozen=True)
@@ -290,12 +278,6 @@ class PopupQueue:
 
     def deadline(self) -> Optional[int]:
         return self._deadline_ms
-
-    def clear(self) -> list[PopupKind]:
-        waiting = [popup for popup, _ in self._items if popup.can_wait()]
-        self._items.clear()
-        self._deadline_ms = None
-        return waiting
 
 
 class HoverDwell:
@@ -552,10 +534,13 @@ class PillqubeApp:
         self._shutting_down = False
         self._pointer_inside = False
 
-        # Spring morphing state
+        # Spring morphing & sliding tab dot state
         self._anim_w = Spring(self.cfg.current.island.collapsed_w)
         self._anim_h = Spring(self.cfg.current.island.collapsed_h)
         self._anim_r = Spring(self.cfg.current.island.radius_collapsed)
+        self._dot_x = Spring(0.0)
+        self._dot_target_x = 0.0
+        self._dot_ready = False
         self._anim_timer: Optional[int] = None
         self._last_frame_s: Optional[float] = None
         self._target_w = self.cfg.current.island.collapsed_w
@@ -583,7 +568,6 @@ class PillqubeApp:
         self._collapse_timer: Optional[int] = None
         self._popup_timer: Optional[int] = None
         self._clock_timer: Optional[int] = None
-        self._countdown_timer: Optional[int] = None
         self._rest_timer: Optional[int] = None
         self._signal_sources: list[int] = []
 
@@ -634,6 +618,7 @@ class PillqubeApp:
         if 0 <= self._active < len(self._panels):
             self._panels[self._active].on_open()
         self._sync_focus_mode()
+        GLib.idle_add(lambda: (self._update_tab_dot_target(snap=not self._dot_ready), False)[1])
 
     def collapse(self) -> None:
         self._cancel_collapse_timer()
@@ -668,7 +653,6 @@ class PillqubeApp:
                 return
 
     def set_window_state(self, state: str | bool, maximized: bool = False) -> None:
-        """Accepts either ``'fullscreen'/'maximized'/'normal'`` or ``(is_fs, is_max)``."""
         if isinstance(state, str):
             low = state.strip().lower()
             self._fullscreen = low == "fullscreen"
@@ -744,7 +728,6 @@ class PillqubeApp:
             self._collapse_timer,
             self._popup_timer,
             self._clock_timer,
-            self._countdown_timer,
             self._rest_timer,
             self._anim_timer,
             self._eq_timer,
@@ -894,8 +877,8 @@ class PillqubeApp:
         self._popup_box.pack_start(popup_col, True, True, 0)
         self._mode_stack.add_named(self._popup_box, "popup")
 
-        # 5. Expanded tabbed shell
-        self._expanded_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        # 5. Expanded tabbed shell with sliding active tab dot
+        self._expanded_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         self._expanded_box.set_margin_start(18)
         self._expanded_box.set_margin_end(18)
         self._expanded_box.set_margin_top(10)
@@ -908,11 +891,16 @@ class PillqubeApp:
         self._tab_bar.set_halign(Gtk.Align.CENTER)
         tab_scroller.add(self._tab_bar)
 
+        self._tab_dot_area = Gtk.DrawingArea()
+        self._tab_dot_area.set_size_request(-1, 5)
+        self._tab_dot_area.connect("draw", self._on_draw_tab_dot)
+
         self._panel_stack = Gtk.Stack()
         self._panel_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
         self._panel_stack.set_transition_duration(120)
 
         self._expanded_box.pack_start(tab_scroller, False, False, 0)
+        self._expanded_box.pack_start(self._tab_dot_area, False, False, 0)
         self._expanded_box.pack_start(self._panel_stack, True, True, 0)
         self._mode_stack.add_named(self._expanded_box, "expanded")
 
@@ -1042,7 +1030,7 @@ class PillqubeApp:
         except GLib.Error as exc:
             logger.debug("app CSS load failed: %s", exc)
 
-    # --- Tabs & panel switching ---
+    # --- Tabs, panel switching & sliding indicator dot ---
 
     def _rebuild_tabs(self) -> None:
         for child in self._tab_bar.get_children():
@@ -1051,6 +1039,7 @@ class PillqubeApp:
             self._panel_stack.remove(child)
 
         self._tab_buttons.clear()
+        self._dot_ready = False
         for idx, panel in enumerate(self._panels):
             btn = Gtk.Button(label=panel.title)
             btn.set_relief(Gtk.ReliefStyle.NONE)
@@ -1067,7 +1056,40 @@ class PillqubeApp:
 
         self._tab_bar.show_all()
         if 0 <= self._active < len(self._panels):
-            self._panel_stack.set_visible_child_name(self._panels[self._active].panel_id.value)
+            self._panel_stack.set_visible_child_name(
+                self._panels[self._active].panel_id.value
+            )
+        GLib.idle_add(lambda: (self._update_tab_dot_target(snap=True), False)[1])
+
+    def _update_tab_dot_target(self, *, snap: bool = False) -> None:
+        if not (0 <= self._active < len(self._tab_buttons)):
+            return
+        btn = self._tab_buttons[self._active]
+        alloc = btn.get_allocation()
+        if alloc.width <= 1:
+            return
+        coords = btn.translate_coordinates(self._tab_dot_area, alloc.width // 2, 0)
+        if coords is None:
+            return
+        tx = float(coords[0])
+        self._dot_target_x = tx
+        if snap or not self._dot_ready or not _animations_enabled():
+            self._dot_x.snap(tx)
+            self._dot_ready = True
+            self._tab_dot_area.queue_draw()
+            return
+        self._last_frame_s = time.monotonic()
+        if self._anim_timer is None:
+            self._anim_timer = GLib.timeout_add(FRAME_MS, self._on_anim_tick)
+
+    def _on_draw_tab_dot(self, _widget: Gtk.DrawingArea, cr: cairo.Context) -> bool:
+        if not self._dot_ready or not self.is_open:
+            return False
+        accent = self.config.active_theme().accent
+        cr.set_source_rgba(accent.r / 255.0, accent.g / 255.0, accent.b / 255.0, 0.95)
+        cr.arc(self._dot_x.pos, 2.5, 2.0, 0.0, 6.283185307179586)
+        cr.fill()
+        return False
 
     def _select_tab(self, index: int) -> None:
         if not (0 <= index < len(self._panels)):
@@ -1086,6 +1108,7 @@ class PillqubeApp:
         self._panel_stack.set_visible_child_name(self._panels[index].panel_id.value)
         if self.is_open:
             self._panels[index].on_open()
+        self._update_tab_dot_target(snap=False)
 
     # --- Sizing, spring morphing & Cairo backdrop ---
 
@@ -1162,14 +1185,20 @@ class PillqubeApp:
         mw = self._anim_w.step(self._target_w, omega=omega, dt=dt)
         mh = self._anim_h.step(self._target_h, omega=omega, dt=dt)
         mr = self._anim_r.step(self._target_r, omega=omega, dt=dt)
+        md = False
+        if self._dot_ready:
+            md = self._dot_x.step(self._dot_target_x, omega=OMEGA_DOT, dt=dt)
+            if md:
+                self._tab_dot_area.queue_draw()
 
-        self._apply_window_geometry(
-            max(1, int(round(self._anim_w.pos))),
-            max(1, int(round(self._anim_h.pos))),
-        )
-        self._win.queue_draw()
+        if mw or mh or mr:
+            self._apply_window_geometry(
+                max(1, int(round(self._anim_w.pos))),
+                max(1, int(round(self._anim_h.pos))),
+            )
+            self._win.queue_draw()
 
-        if not (mw or mh or mr):
+        if not (mw or mh or mr or md):
             self._anim_timer = None
             return False
         return True
