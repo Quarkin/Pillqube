@@ -1,4 +1,4 @@
-"""Entry point for Pillqube: registers all 15 panels, Batch 1 platform hooks, and launches GTK 3."""
+"""Entry point for Pillqube: registers all 15 panels, sealing, preview CLI, and launches GTK 3."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ gi.require_version("Gdk", "3.0")
 from gi.repository import GLib, Gtk
 
 from pillqube.app import register_panel_factory, run as run_app
+from pillqube.core import sealer
 from pillqube.core.constants import APP_NAME, DATA_DIR, PanelId, ensure_dirs
 from pillqube.panels.base import BasePanel
 from pillqube.platform.manager import PlatformManager
@@ -162,13 +163,43 @@ def _configure_logging() -> None:
     )
 
 
+def _handle_cli_flags(argv: list[str]) -> Optional[int]:
+    if not argv:
+        return None
+    flag = argv[0]
+    if flag == "--preview":
+        from pillqube.preview.window import main_cli
+
+        return main_cli(argv[1:])
+    if flag == "--install-nemo-action":
+        from pillqube.preview import install_nemo_action, nemo_action_path
+
+        if install_nemo_action():
+            print(f"Installed Nemo action: {nemo_action_path()}")
+            return 0
+        print("Could not install Nemo action.", file=sys.stderr)
+        return 1
+    if flag == "--remove-nemo-action":
+        from pillqube.preview import remove_nemo_action
+
+        remove_nemo_action()
+        print("Removed Nemo Quick Preview action.")
+        return 0
+    return None
+
+
 def main() -> int:
     _configure_logging()
+    cli_exit = _handle_cli_flags(sys.argv[1:])
+    if cli_exit is not None:
+        return cli_exit
+
     lock_fd = _acquire_instance_lock()
     if lock_fd is None:
         print(f"{APP_NAME} is already running.", file=sys.stderr)
         return 0
 
+    sealer.install(require_seal=False)
     platform_mgr = PlatformManager()
     try:
         register_all_panels(platform_mgr)
