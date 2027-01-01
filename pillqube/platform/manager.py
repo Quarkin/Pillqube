@@ -1,4 +1,4 @@
-"""Orchestrates tray icon, hotkeys, Alt+Tab switcher, X11 auto-dodge, top strut, autostart, and live popups."""
+"""Orchestrates tray icon, settings, hotkeys, Alt+Tab switcher, X11 auto-dodge, top strut, autostart, and live popups."""
 
 from __future__ import annotations
 
@@ -165,7 +165,7 @@ def _build_popup(
 
 
 class PlatformManager:
-    """Coordinates Linux Mint / X11 background integrations and the Alt+Tab carousel."""
+    """Coordinates Linux Mint / X11 background integrations, settings, and the Alt+Tab carousel."""
 
     def __init__(self) -> None:
         self._app_ctx: Optional[Any] = None
@@ -182,6 +182,7 @@ class PlatformManager:
             on_toggle_island=self._toggle_island,
             on_open_tab=self._open_tab,
             on_open_switcher=lambda: self._open_switcher(reverse=False, hold_alt=False),
+            on_open_settings=self._open_settings,
             on_open_config=self._open_config,
             on_reload_config=self._reload_config,
             on_toggle_popups_mute=self._set_popups_muted,
@@ -439,6 +440,17 @@ class PlatformManager:
             push(popup)
 
     # --- Tray & hotkey actions ---
+
+    def _open_settings(self) -> None:
+        if self._stopped or self._app_ctx is None:
+            return
+        try:
+            from pillqube.settings import open_settings
+
+            open_settings(self._app_ctx)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("could not open settings window: %s", exc)
+            self._open_config()
 
     def _open_switcher(self, *, reverse: bool = False, hold_alt: bool = True) -> None:
         if self._stopped:
