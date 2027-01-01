@@ -1,4 +1,4 @@
-"""Subscribed .ics calendar feed storage, safe cached fetcher, and range expansion."""
+"""Subscribed .ics calendar feed storage, keyring sealing, safe cached fetcher, and range expansion."""
 
 from __future__ import annotations
 
@@ -6,11 +6,9 @@ from dataclasses import dataclass
 from datetime import date, datetime
 import ipaddress
 import logging
-import os
 from pathlib import Path
 import re
 import socket
-import tempfile
 import threading
 import time
 from typing import Any, Callable, Optional
@@ -47,24 +45,6 @@ FEED_PALETTE: tuple[str, ...] = (
     "#FFD60A",  # Gold
     "#8E8E93",  # Slate
 )
-
-
-def _atomic_write_bytes(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".pq-", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(tmp_name, 0o600)
-        os.replace(tmp_name, path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
 
 
 def normalize_feed_source(raw: str) -> tuple[Optional[str], Optional[str]]:
@@ -223,7 +203,11 @@ class FeedConfig:
             enabled=bool(enabled) if isinstance(enabled, bool) else True,
             etag=etag if isinstance(etag, str) else "",
             last_modified=last_mod if isinstance(last_mod, str) else "",
-            last_sync=int(last_sync) if isinstance(last_sync, int) and not isinstance(last_sync, bool) else 0,
+            last_sync=(
+                int(last_sync)
+                if isinstance(last_sync, int) and not isinstance(last_sync, bool)
+                else 0
+            ),
             last_error=last_err if isinstance(last_err, str) else "",
         )
 
@@ -297,7 +281,7 @@ def format_last_sync(epoch_s: int) -> str:
 
 
 class FeedManager:
-    """Manages subscribed `.ics` feeds, disk cache, background refresh, and display timezone."""
+    """Manages subscribed `.ics` feeds, sealed disk cache, background refresh, and display timezone."""
 
     def __init__(
         self,
@@ -312,6 +296,7 @@ class FeedManager:
         self._lock = threading.Lock()
         self._feeds: list[FeedConfig] = []
         self._timezone: str = ""
+        self._store_locked: bool = False
         self._parsed: dict[str, IcsCalendar] = {}
         self._range_cache_key: Optional[tuple[Any, ...]] = None
         self._range_cache: dict[date, list[CalendarEvent]] = {}
@@ -323,11 +308,12 @@ class FeedManager:
         self._stopped = False
 
         self._load_store()
-        self._load_cached_calendars()
+        if not self._store_locked:
+            self._load_cached_calendars()
         self._arm_timer()
 
         # Refresh stale enabled feeds once shortly after startup.
-        if self._has_stale_enabled_feeds():
+        if not self._store_locked and self._has_stale_enabled_feeds():
             GLib.timeout_add_seconds(3, self._startup_refresh)
 
     def _startup_refresh(self) -> bool:
@@ -340,14 +326,14 @@ class FeedManager:
             return None
         return self._cache_dir / f"{feed_id}.ics"
 
-    def _load_store(self) -> None:
-        raw = kept.load(self._store_path, dict, expected_type=dict)
+    def _parse_store_dict(self, raw: dict[str, Any]) -> tuple[str, list[FeedConfig]]:
+        tz_out = ""
         tz_val = raw.get("timezone", "")
         if isinstance(tz_val, str) and cal_ics.is_valid_tz_name(tz_val):
-            self._timezone = tz_val.strip()
+            tz_out = tz_val.strip()
+        loaded: list[FeedConfig] = []
         raw_feeds = raw.get("feeds", [])
         if isinstance(raw_feeds, list):
-            loaded: list[FeedConfig] = []
             seen_ids: set[str] = set()
             for entry in raw_feeds:
                 fc = FeedConfig.from_dict(entry)
@@ -357,29 +343,82 @@ class FeedManager:
                 loaded.append(fc)
                 if len(loaded) >= MAX_FEEDS:
                     break
-            self._feeds = loaded
+        return (tz_out, loaded)
 
-    def _save_store(self) -> None:
+    def _load_store(self) -> None:
+        try:
+            raw = kept.try_load(self._store_path, dict, expected_type=dict)
+        except kept.SealedFileError as exc:
+            logger.warning("calendars.json is sealed and locked: %s", exc)
+            with self._lock:
+                self._store_locked = True
+            return
+        except (OSError, ValueError) as exc:
+            logger.debug("reading %s failed: %s", self._store_path, exc)
+            if kept.is_damaged(exc):
+                try:
+                    kept.put_aside(self._store_path)
+                except OSError:
+                    pass
+            with self._lock:
+                self._store_locked = False
+            return
+
+        tz_name, feeds = self._parse_store_dict(raw)
         with self._lock:
+            self._timezone = tz_name
+            self._feeds = feeds
+            self._store_locked = False
+
+    def _try_unlock_store(self) -> bool:
+        """Retry reading a previously locked ``calendars.json``."""
+        with self._lock:
+            if not self._store_locked:
+                return True
+        self._load_store()
+        with self._lock:
+            unlocked = not self._store_locked
+        if unlocked:
+            self._load_cached_calendars()
+            self._arm_timer()
+        return unlocked
+
+    def _save_store(self) -> bool:
+        with self._lock:
+            if self._store_locked:
+                return False
             payload = {
                 "timezone": self._timezone,
                 "feeds": [fc.to_dict() for fc in self._feeds],
             }
+        # Never downgrade an already-sealed calendars.json to plaintext.
+        use_seal = kept.has_sealer() or kept.is_sealed_file(self._store_path)
         try:
-            kept.save(self._store_path, payload)
+            kept.save(self._store_path, payload, seal=use_seal)
+            return True
+        except kept.SealedFileError as exc:
+            logger.warning("could not save sealed calendars.json: %s", exc)
+            return False
         except Exception as exc:  # noqa: BLE001
             logger.debug("could not save calendars.json: %s", exc)
+            return False
 
     def _load_cached_calendars(self) -> None:
         parsed: dict[str, IcsCalendar] = {}
         with self._lock:
+            if self._store_locked:
+                return
             feeds = list(self._feeds)
         for fc in feeds:
             path = self._cache_path(fc.id)
             if path is None or not path.is_file():
                 continue
             try:
-                text = path.read_text(encoding="utf-8", errors="replace")
+                raw_bytes = kept.read(path)
+                text = raw_bytes.decode("utf-8", errors="replace")
+            except kept.SealedFileError as exc:
+                logger.warning("cached calendar %s is sealed and locked: %s", fc.id, exc)
+                continue
             except OSError:
                 continue
             cal = cal_ics.parse_ics(text, fallback_name=fc.name)
@@ -405,7 +444,7 @@ class FeedManager:
         if self._stopped:
             return
         with self._lock:
-            has_enabled = any(fc.enabled for fc in self._feeds)
+            has_enabled = (not self._store_locked) and any(fc.enabled for fc in self._feeds)
         if not has_enabled:
             return
         self._timer_id = GLib.timeout_add_seconds(REFRESH_INTERVAL_S, self._on_periodic_refresh)
@@ -426,6 +465,11 @@ class FeedManager:
     # --- Public properties & CRUD ---
 
     @property
+    def is_locked(self) -> bool:
+        with self._lock:
+            return self._store_locked
+
+    @property
     def timezone_name(self) -> str:
         with self._lock:
             return self._timezone
@@ -435,6 +479,8 @@ class FeedManager:
         if not cal_ics.is_valid_tz_name(cleaned):
             return (False, f"Unknown timezone: {cleaned}")
         with self._lock:
+            if self._store_locked:
+                return (False, "Calendars are locked — unlock your keyring and press Refresh")
             self._timezone = cleaned
             self._cache_version += 1
             self._range_cache_key = None
@@ -461,6 +507,8 @@ class FeedManager:
         if err is not None or norm_url is None:
             return (None, err or "Invalid feed URL")
         with self._lock:
+            if self._store_locked:
+                return (None, "Calendars are locked — unlock your keyring and press Refresh")
             if len(self._feeds) >= MAX_FEEDS:
                 return (None, f"Limit of {MAX_FEEDS} feeds reached")
             if any(fc.url == norm_url for fc in self._feeds):
@@ -488,12 +536,15 @@ class FeedManager:
 
     def remove_feed(self, feed_id: str) -> None:
         with self._lock:
+            if self._store_locked:
+                return
             before = len(self._feeds)
             self._feeds = [fc for fc in self._feeds if fc.id != feed_id]
             self._parsed.pop(feed_id, None)
             self._cache_version += 1
             self._range_cache_key = None
-        if len(self._feeds) != before:
+            changed = len(self._feeds) != before
+        if changed:
             cache_file = self._cache_path(feed_id)
             if cache_file is not None:
                 try:
@@ -507,6 +558,8 @@ class FeedManager:
     def set_feed_enabled(self, feed_id: str, enabled: bool) -> None:
         changed = False
         with self._lock:
+            if self._store_locked:
+                return
             for fc in self._feeds:
                 if fc.id == feed_id and fc.enabled != enabled:
                     fc.enabled = enabled
@@ -524,6 +577,8 @@ class FeedManager:
     def cycle_feed_color(self, feed_id: str) -> None:
         changed = False
         with self._lock:
+            if self._store_locked:
+                return
             for fc in self._feeds:
                 if fc.id == feed_id:
                     try:
@@ -543,7 +598,12 @@ class FeedManager:
 
     def refresh_feed(self, feed_id: str) -> None:
         with self._lock:
-            target = next((FeedConfig(**fc.to_dict()) for fc in self._feeds if fc.id == feed_id), None)
+            if self._store_locked:
+                return
+            target = next(
+                (FeedConfig(**fc.to_dict()) for fc in self._feeds if fc.id == feed_id),
+                None,
+            )
         if target is None or self._stopped:
             return
         threading.Thread(
@@ -556,6 +616,23 @@ class FeedManager:
     def refresh_all(self, *, force: bool = True) -> None:
         if self._stopped:
             return
+        with self._lock:
+            locked = self._store_locked
+        if locked:
+            if not force:
+                return
+            with self._refresh_lock:
+                if self._refreshing:
+                    return
+                self._refreshing = True
+            threading.Thread(
+                target=self._unlock_and_sync,
+                args=(force,),
+                name="pillqube-cal-unlock",
+                daemon=True,
+            ).start()
+            return
+
         now_s = int(time.time())
         with self._lock:
             targets = [
@@ -577,7 +654,26 @@ class FeedManager:
             daemon=True,
         ).start()
 
-    def _sync_batch(self, targets: list[FeedConfig]) -> None:
+    def _unlock_and_sync(self, force: bool) -> None:
+        try:
+            if not self._try_unlock_store():
+                return
+            now_s = int(time.time())
+            with self._lock:
+                targets = [
+                    FeedConfig(**fc.to_dict())
+                    for fc in self._feeds
+                    if fc.enabled
+                    and (force or fc.last_sync <= 0 or (now_s - fc.last_sync) >= REFRESH_INTERVAL_S)
+                ]
+            if targets:
+                self._sync_batch(targets, manage_flag=False)
+        finally:
+            with self._refresh_lock:
+                self._refreshing = False
+            self._emit_updated()
+
+    def _sync_batch(self, targets: list[FeedConfig], *, manage_flag: bool = True) -> None:
         try:
             any_changed = False
             for snap in targets:
@@ -593,10 +689,15 @@ class FeedManager:
                         status = "error"
                         err = "Not a valid .ics calendar"
                     else:
+                        cache_err = ""
                         cache_file = self._cache_path(snap.id)
                         if cache_file is not None:
+                            use_seal = kept.has_sealer() or kept.is_sealed_file(cache_file)
                             try:
-                                _atomic_write_bytes(cache_file, data)
+                                kept.write(cache_file, data, seal=use_seal)
+                            except kept.SealedFileError:
+                                cache_err = "Keyring locked — kept in memory only"
+                                logger.warning("could not seal cached feed %s", snap.id)
                             except OSError:
                                 logger.debug("could not cache feed %s", snap.id)
                         with self._lock:
@@ -608,7 +709,7 @@ class FeedManager:
                                     fc.etag = new_etag
                                     fc.last_modified = new_lm
                                     fc.last_sync = now_s
-                                    fc.last_error = ""
+                                    fc.last_error = cache_err
                                     break
                             self._cache_version += 1
                             self._range_cache_key = None
@@ -634,9 +735,10 @@ class FeedManager:
             if any_changed:
                 self._save_store()
         finally:
-            with self._refresh_lock:
-                self._refreshing = False
-            self._emit_updated()
+            if manage_flag:
+                with self._refresh_lock:
+                    self._refreshing = False
+                self._emit_updated()
 
     def events_in_range(
         self,
