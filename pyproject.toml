@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pillqube"
+version = "0.1.0"
+description = "Floating GTK 3 desktop island for Linux Mint / X11"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+
+[project.scripts]
+pillqube = "pillqube.main:main"
+
+[tool.setuptools.packages.find]
+include = ["pillqube*"]
