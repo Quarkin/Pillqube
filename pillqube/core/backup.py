@@ -12,6 +12,9 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
+import subprocess
+import sys
 import threading
 import time
 from typing import Any, Callable, Optional
@@ -56,6 +59,7 @@ TRACKED_FILES: tuple[str, ...] = (
 _ENDING_WAIT_SECONDS = 10.0
 _BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
+_ASCII_DIGITS_RE = re.compile(r"^[0-9]+$")
 
 
 class BackupState(str, Enum):
@@ -94,6 +98,23 @@ _state_lock = threading.Lock()
 _state: BackupState = BackupState.IDLE
 _message: Optional[str] = None
 _chosen: Optional[Backup] = None
+_restarting: bool = False
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant: {token}")
+
+
+def _plural(count: int, word: str) -> str:
+    return f"{count} {word}" if count == 1 else f"{count} {word}s"
+
+
+def _format_summary(backup: Backup) -> str:
+    return (
+        f"Ready: {_plural(len(backup.notes), 'note')}, "
+        f"{_plural(len(backup.tasks), 'task')}, "
+        f"{_plural(len(backup.reminders), 'reminder')}"
+    )
 
 
 def _set_state(
@@ -102,8 +123,8 @@ def _set_state(
     *,
     notify: Optional[Callable[[BackupState, Optional[str]], None]] = None,
 ) -> None:
+    global _state, _message
     with _state_lock:
-        global _state, _message
         _state = new_state
         _message = message
     if notify is not None:
@@ -122,14 +143,15 @@ def _dispatch_ui(callback: Callable[[], None]) -> None:
     """Deliver state notifications on the GTK main loop when available."""
     try:
         from gi.repository import GLib
-
-        def _invoke() -> bool:
-            callback()
-            return False
-
-        GLib.idle_add(_invoke)
-    except Exception:  # noqa: BLE001
+    except (ImportError, ValueError):
         callback()
+        return
+
+    def _invoke() -> bool:
+        callback()
+        return False
+
+    GLib.idle_add(_invoke)
 
 
 def state() -> tuple[BackupState, Optional[str]]:
@@ -139,10 +161,10 @@ def state() -> tuple[BackupState, Optional[str]]:
 
 
 def forget() -> None:
-    """Clear any staged choice or error message unless a file dialog is open."""
+    """Clear any staged choice or error message unless a dialog or restart is active."""
     global _state, _message, _chosen
     with _state_lock:
-        if _state is not BackupState.CHOOSING:
+        if not _restarting and _state is not BackupState.CHOOSING:
             _chosen = None
             _state = BackupState.IDLE
             _message = None
@@ -158,7 +180,7 @@ def _load_list_file(path: Path) -> list[dict[str, Any]]:
         raw = kept.read(path)
     except FileNotFoundError:
         return []
-    data = json.loads(raw.decode("utf-8"))
+    data = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
     if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
         raise ValueError(f"{path.name} does not contain a list of entries")
     return data
@@ -192,8 +214,11 @@ def collect(
 def parse(raw_bytes: bytes) -> Optional[Backup]:
     """Validate raw backup JSON bytes as a whole, or return ``None``."""
     try:
-        decoded = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        decoded = json.loads(
+            raw_bytes.decode("utf-8"),
+            parse_constant=_reject_json_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         logger.debug("backup parse failed: %s", exc)
         return None
 
@@ -242,12 +267,17 @@ def parse(raw_bytes: bytes) -> Optional[Backup]:
 
 
 def read_backup(file_path: Path | str) -> Optional[Backup]:
-    """Read and validate a backup file within the size limit."""
+    """Read and validate a regular backup file within the size limit."""
     target = Path(file_path)
     try:
-        if target.stat().st_size > MAX_BACKUP_BYTES:
+        st = target.stat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_BACKUP_BYTES:
             return None
-        return parse(target.read_bytes())
+        with target.open("rb") as handle:
+            raw = handle.read(MAX_BACKUP_BYTES + 1)
+        if len(raw) > MAX_BACKUP_BYTES:
+            return None
+        return parse(raw)
     except OSError as exc:
         logger.debug("backup read failed: %s", exc)
         return None
@@ -260,7 +290,7 @@ def _numbered_dirs(folder: Path) -> list[int]:
         return numbers
     try:
         for entry in folder.iterdir():
-            if entry.is_dir() and entry.name.isdigit():
+            if entry.is_dir() and _ASCII_DIGITS_RE.fullmatch(entry.name):
                 numbers.append(int(entry.name))
     except OSError:
         pass
@@ -311,7 +341,8 @@ def stage(
         "before": str(next_num),
         "backup": backup.to_dict(),
     }
-    kept.save(data_dir / RESTORE_STAGING_FILE.name, waiting_payload)
+    # Leave staging file unsealed (still 0o600) so next startup applies even if keyring is locked.
+    kept.save(data_dir / RESTORE_STAGING_FILE.name, waiting_payload, seal=False)
 
     existing_nums.append(next_num)
     excess = len(existing_nums) - MAX_BACKUPS_KEPT
@@ -630,12 +661,17 @@ def _settings_for(data_dir: Path, config_dir: Path, backup_settings: str) -> str
     return _dump_toml(parsed_table)
 
 
+def _save_list_preserving_seal(target: Path, items: list[dict[str, Any]]) -> None:
+    use_seal = kept.has_sealer() and kept.is_sealed_file(target)
+    kept.save(target, items, seal=True if use_seal else None)
+
+
 def _put(data_dir: Path, config_dir: Path, backup: Backup) -> None:
     """Write restored data files and config atomically."""
     settings_text = _settings_for(data_dir, config_dir, backup.settings)
-    kept.save(data_dir / NOTES_FILE, backup.notes)
-    kept.save(data_dir / TASKS_FILE, backup.tasks)
-    kept.save(data_dir / REMINDERS_FILE, backup.reminders)
+    _save_list_preserving_seal(data_dir / NOTES_FILE, backup.notes)
+    _save_list_preserving_seal(data_dir / TASKS_FILE, backup.tasks)
+    _save_list_preserving_seal(data_dir / REMINDERS_FILE, backup.reminders)
     kept.write_plain(config_dir / SETTINGS_FILE, settings_text.encode("utf-8"))
 
 
@@ -648,12 +684,10 @@ def _is_pid_alive(pid: int) -> bool:
     except ProcessLookupError:
         return False
     except PermissionError:
-        # Belongs to another user (or restricted namespace); do not stall waiting.
         return False
     except OSError:
         return False
 
-    # Treat zombie processes in /proc as already exited.
     try:
         stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
         end_comm = stat_text.rfind(")")
@@ -684,9 +718,10 @@ def finish_in(data_dir: Path, config_dir: Path) -> bool:
         return False
 
     done = False
+    remove_waiting = True
     try:
         raw = kept.read(waiting_file)
-        waiting = json.loads(raw.decode("utf-8"))
+        waiting = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
         if not isinstance(waiting, dict):
             raise ValueError("invalid restore staging format")
 
@@ -697,7 +732,7 @@ def finish_in(data_dir: Path, config_dir: Path) -> bool:
             isinstance(pid, bool)
             or not isinstance(pid, int)
             or not isinstance(before_name, str)
-            or not before_name.isdigit()
+            or not _ASCII_DIGITS_RE.fullmatch(before_name)
             or not isinstance(backup_dict, dict)
         ):
             raise ValueError("invalid restore staging fields")
@@ -713,21 +748,29 @@ def finish_in(data_dir: Path, config_dir: Path) -> bool:
         except Exception as exc:  # noqa: BLE001
             logger.debug("restoring backup failed, rolling back: %s", exc)
             snapshot_dir = data_dir / BACKUP_BEFORE_RESTORE_DIR.name / before_name
-            for name in TRACKED_FILES:
-                try:
-                    _copy_or_remove(
-                        snapshot_dir / name,
-                        _target_path(name, data_dir, config_dir),
-                    )
-                except OSError as restore_err:
-                    logger.debug("rollback failed for %s: %s", name, restore_err)
+            if snapshot_dir.is_dir():
+                for name in TRACKED_FILES:
+                    try:
+                        _copy_or_remove(
+                            snapshot_dir / name,
+                            _target_path(name, data_dir, config_dir),
+                        )
+                    except OSError as restore_err:
+                        logger.debug("rollback failed for %s: %s", name, restore_err)
+            else:
+                logger.warning("rollback snapshot missing (%s); leaving current files intact", snapshot_dir)
+    except kept.SealedFileError as exc:
+        # Leave staged restore intact so a later unlocked startup can finish it.
+        remove_waiting = False
+        logger.warning("staged restore waiting for keyring unlock: %s", exc)
     except Exception as exc:  # noqa: BLE001
         logger.debug("staged backup ignored: %s", exc)
     finally:
-        try:
-            waiting_file.unlink(missing_ok=True)
-        except OSError as exc:
-            logger.debug("could not remove staged restore file: %s", exc)
+        if remove_waiting:
+            try:
+                waiting_file.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.debug("could not remove staged restore file: %s", exc)
     return done
 
 
@@ -740,20 +783,31 @@ def _pick_file(save: bool, parent: Any = None) -> Optional[Path]:
         import gi
 
         gi.require_version("Gtk", "3.0")
-        from gi.repository import Gtk
+        gi.require_version("Gdk", "3.0")
+        from gi.repository import Gdk, Gtk
     except (ImportError, ValueError) as exc:
         logger.debug("GTK file dialog unavailable: %s", exc)
         return None
 
+    if Gdk.Display.get_default() is None:
+        return None
+
+    parent_win = parent if isinstance(parent, Gtk.Window) else None
     action = Gtk.FileChooserAction.SAVE if save else Gtk.FileChooserAction.OPEN
     title = f"Save {APP_NAME} backup" if save else f"Choose {APP_NAME} backup"
     accept = "Save" if save else "Open"
 
-    dialog = Gtk.FileChooserNative.new(title, parent, action, accept, "Cancel")
+    dialog = Gtk.FileChooserNative.new(title, parent_win, action, accept, "Cancel")
     file_filter = Gtk.FileFilter()
     file_filter.set_name(f"{APP_NAME} backup (*{BACKUP_EXTENSION})")
     file_filter.add_pattern(f"*{BACKUP_EXTENSION}")
     dialog.add_filter(file_filter)
+
+    if not save:
+        all_filter = Gtk.FileFilter()
+        all_filter.set_name("All files")
+        all_filter.add_pattern("*")
+        dialog.add_filter(all_filter)
 
     if save:
         dialog.set_do_overwrite_confirmation(True)
@@ -785,9 +839,9 @@ def export(
     on_state: Optional[Callable[[BackupState, Optional[str]], None]] = None,
 ) -> None:
     """Prompt for a destination on the UI thread, then export in the background."""
-    current, _ = state()
-    if current is BackupState.CHOOSING:
-        return
+    with _state_lock:
+        if _restarting or _state is BackupState.CHOOSING:
+            return
 
     _set_state(BackupState.CHOOSING, notify=on_state)
     destination = _pick_file(save=True, parent=parent)
@@ -801,7 +855,21 @@ def export(
         try:
             backup = collect(DATA_DIR, CONFIG_DIR)
             payload = json.dumps(backup.to_dict(), ensure_ascii=False, indent=2).encode("utf-8")
-            kept.write_plain(destination, payload)
+            if len(payload) > MAX_BACKUP_BYTES:
+                _set_state(
+                    BackupState.TROUBLE,
+                    "Backup exceeds the 20 MB limit.",
+                    notify=on_state,
+                )
+                return
+            kept.write(destination, payload, seal=False)
+        except kept.SealedFileError:
+            _set_state(
+                BackupState.TROUBLE,
+                "Unlock your keyring and try exporting again.",
+                notify=on_state,
+            )
+            return
         except Exception as exc:  # noqa: BLE001
             logger.debug("backup export failed: %s", exc)
             _set_state(
@@ -810,7 +878,7 @@ def export(
                 notify=on_state,
             )
             return
-        _set_state(BackupState.SAVED, notify=on_state)
+        _set_state(BackupState.SAVED, f"Saved to {destination.name}", notify=on_state)
 
     if not _start_worker(_run_export):
         _set_state(BackupState.IDLE, notify=on_state)
@@ -821,9 +889,9 @@ def choose(
     on_state: Optional[Callable[[BackupState, Optional[str]], None]] = None,
 ) -> None:
     """Prompt for a backup file on the UI thread, then validate it in the background."""
-    current, _ = state()
-    if current is BackupState.CHOOSING:
-        return
+    with _state_lock:
+        if _restarting or _state is BackupState.CHOOSING:
+            return
 
     _set_state(BackupState.CHOOSING, notify=on_state)
     source = _pick_file(save=False, parent=parent)
@@ -833,4 +901,116 @@ def choose(
 
     def _run_validate() -> None:
         backup = read_backup(source)
-        if backup
+        if backup is None:
+            _set_chosen(None)
+            _set_state(
+                BackupState.TROUBLE,
+                "That isn't a valid Pillqube backup (or it's over 20 MB).",
+                notify=on_state,
+            )
+            return
+        _set_chosen(backup)
+        _set_state(BackupState.READY, _format_summary(backup), notify=on_state)
+
+    if not _start_worker(_run_validate):
+        _set_chosen(None)
+        _set_state(BackupState.IDLE, notify=on_state)
+
+
+def cancel(
+    on_state: Optional[Callable[[BackupState, Optional[str]], None]] = None,
+    *,
+    unstage: bool = False,
+) -> None:
+    """Discard any chosen backup (and optionally clear a staged restore for this PID)."""
+    global _state, _message, _chosen
+    with _state_lock:
+        if _restarting or _state is BackupState.CHOOSING:
+            return
+        _chosen = None
+        _state = BackupState.IDLE
+        _message = None
+
+    if unstage:
+        waiting_file = DATA_DIR / RESTORE_STAGING_FILE.name
+        try:
+            if waiting_file.is_file():
+                raw = json.loads(kept.read(waiting_file).decode("utf-8"))
+                if isinstance(raw, dict) and raw.get("pid") == os.getpid():
+                    waiting_file.unlink(missing_ok=True)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("could not unstage backup: %s", exc)
+
+    if on_state is not None:
+        _dispatch_ui(lambda: on_state(BackupState.IDLE, None))
+
+
+def restore(
+    on_state: Optional[Callable[[BackupState, Optional[str]], None]] = None,
+    on_quit: Optional[Callable[[], None]] = None,
+    *,
+    spawn: bool = True,
+) -> bool:
+    """Stage the validated backup, launch a fresh Pillqube process, and exit cleanly."""
+    global _restarting
+    with _state_lock:
+        if _restarting or _chosen is None:
+            return False
+        chosen = _chosen
+
+    try:
+        stage(chosen, os.getpid(), DATA_DIR, CONFIG_DIR)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("backup staging failed: %s", exc)
+        _set_state(
+            BackupState.TROUBLE,
+            "The backup couldn't be prepared for restore.",
+            notify=on_state,
+        )
+        return False
+
+    _set_chosen(None)
+    if not spawn:
+        _set_state(
+            BackupState.READY,
+            "Staged. Restart Pillqube to finish restoring.",
+            notify=on_state,
+        )
+        return True
+
+    try:
+        subprocess.Popen(
+            [sys.executable, "-m", "pillqube.main"],
+            start_new_session=True,
+            close_fds=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError as exc:
+        logger.debug("could not spawn replacement Pillqube process: %s", exc)
+        _set_state(
+            BackupState.READY,
+            "Staged. Restart Pillqube manually to finish restoring.",
+            notify=on_state,
+        )
+        return True
+
+    with _state_lock:
+        _restarting = True
+    _set_state(BackupState.READY, "Restarting to restore…", notify=on_state)
+
+    if on_quit is not None:
+        _dispatch_ui(on_quit)
+    else:
+        def _quit_gtk() -> None:
+            try:
+                from gi.repository import Gtk
+
+                if Gtk.main_level() > 0:
+                    Gtk.main_quit()
+            except Exception:  # noqa: BLE001
+                pass
+
+        _dispatch_ui(_quit_gtk)
+    return True
