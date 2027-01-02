@@ -10,7 +10,11 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
+import select
 import shutil
+import signal
+import stat
 import subprocess
 import tempfile
 import threading
@@ -44,6 +48,80 @@ SHOT_WAIT_MS = 450
 MAX_THUMB_SOURCE_BYTES = 20 * 1024 * 1024  # 20 MiB read cap
 CMD_TIMEOUT_S = 300.0
 LIBREOFFICE_SITE = "https://www.libreoffice.org/download/download-libreoffice/"
+
+_ASCII_DIGITS_RE = re.compile(r"^[0-9]+$")
+
+
+def _clear_children(container: Gtk.Container) -> None:
+    for child in container.get_children():
+        container.remove(child)
+        child.destroy()
+
+
+def _norm_path(path: str) -> str:
+    norm = os.path.normpath(path)
+    if norm.startswith("//") and not norm.startswith("///"):
+        return norm[1:]
+    return norm
+
+
+def _terminate_proc_group(proc: subprocess.Popen[Any]) -> None:
+    """Stop a spawned subprocess and any child workers (e.g. soffice.bin)."""
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=1.5)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=1.5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _run_cancellable_cmd(
+    cmd: list[str],
+    stop_event: threading.Event,
+    *,
+    timeout_s: float = CMD_TIMEOUT_S,
+    cwd: Optional[str] = None,
+) -> int:
+    """Run ``cmd`` in its own session while polling ``stop_event`` and timeout."""
+    deadline = time.monotonic() + timeout_s
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        cwd=cwd,
+        start_new_session=True,
+    )
+    while True:
+        if stop_event.is_set():
+            _terminate_proc_group(proc)
+            raise InterruptedError("cancelled")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            _terminate_proc_group(proc)
+            raise TimeoutError("Conversion timed out")
+        try:
+            return proc.wait(timeout=min(0.2, remaining))
+        except subprocess.TimeoutExpired:
+            continue
 
 
 # --- Domain enums & models ---
@@ -128,6 +206,7 @@ _EXT_KIND: dict[str, Kind] = {
     ".gif": Kind.PICTURE,
     ".tif": Kind.PICTURE,
     ".tiff": Kind.PICTURE,
+    ".svg": Kind.PICTURE,
     ".mp3": Kind.SOUND,
     ".wav": Kind.SOUND,
     ".flac": Kind.SOUND,
@@ -219,22 +298,32 @@ def format_hotkey(raw: str) -> str:
 
 
 def together(files: list[str]) -> Optional[tuple[Kind, list[str]]]:
-    """Return ``(kind, valid_files)`` when all dropped files share one convertible kind."""
+    """Return ``(kind, valid_unique_files)`` when all files share one convertible kind."""
     valid: list[str] = []
+    seen: set[str] = set()
     chosen_kind: Optional[Kind] = None
     for raw in files:
         if not isinstance(raw, str) or not raw or "\x00" in raw:
             continue
-        if not os.path.isfile(raw):
+        norm = _norm_path(raw)
+        if not os.path.isabs(norm):
             continue
-        kind = _EXT_KIND.get(Path(raw).suffix.lower())
+        try:
+            st = os.stat(norm)
+            if not stat.S_ISREG(st.st_mode):
+                continue
+        except OSError:
+            continue
+        kind = _EXT_KIND.get(Path(norm).suffix.lower())
         if kind is None:
             return None
         if chosen_kind is None:
             chosen_kind = kind
         elif kind is not chosen_kind:
             return None
-        valid.append(os.path.normpath(raw))
+        if norm not in seen:
+            seen.add(norm)
+            valid.append(norm)
     if chosen_kind is None or not valid:
         return None
     return (chosen_kind, valid)
@@ -276,7 +365,7 @@ def _unique_out_path(src: Path, target_ext: str) -> Path:
     """Choose a non-colliding sibling output path so originals are never overwritten."""
     ext = target_ext.lstrip(".")
     candidate = src.with_name(f"{src.stem}.{ext}")
-    if not candidate.exists() and os.path.normpath(str(candidate)) != os.path.normpath(str(src)):
+    if not candidate.exists() and _norm_path(str(candidate)) != _norm_path(str(src)):
         return candidate
     for idx in range(2, 10_000):
         numbered = src.with_name(f"{src.stem} ({idx}).{ext}")
@@ -292,8 +381,9 @@ def _uris_to_local_paths(uris: list[str]) -> list[str]:
         if parsed.scheme != "file" or parsed.netloc not in ("", "localhost"):
             continue
         raw = url2pathname(parsed.path)
-        if raw and "\x00" not in raw:
-            paths.append(os.path.normpath(raw))
+        if not raw or "\x00" in raw or not os.path.isabs(raw):
+            continue
+        paths.append(_norm_path(raw))
     return paths
 
 
@@ -358,6 +448,10 @@ def _find_pdftoppm() -> Optional[str]:
     return shutil.which("pdftoppm")
 
 
+def _find_pdftotext() -> Optional[str]:
+    return shutil.which("pdftotext")
+
+
 def _has_pillow() -> bool:
     try:
         return importlib.util.find_spec("PIL") is not None
@@ -370,6 +464,7 @@ def available_offers(kind: Kind, files: list[str]) -> list[To]:
     has_ff = _find_ffmpeg() is not None
     has_pil = _has_pillow()
     has_ppm = _find_pdftoppm() is not None
+    has_txt = _find_pdftotext() is not None
 
     if kind is Kind.PICTURE:
         targets = [To.PNG, To.JPG, To.BMP, To.PDF]
@@ -385,6 +480,8 @@ def available_offers(kind: Kind, files: list[str]) -> list[To]:
         targets = []
         if has_ppm:
             targets.append(To.PNG)
+        if has_txt or has_lo:
+            targets.append(To.TXT)
         if has_lo:
             targets.extend((To.DOCX, To.ODT))
     elif kind is Kind.SHEET:
@@ -403,14 +500,16 @@ def available_offers(kind: Kind, files: list[str]) -> list[To]:
 
 
 def _flatten_pixbuf_rgb(pixbuf: GdkPixbuf.Pixbuf) -> GdkPixbuf.Pixbuf:
-    if not pixbuf.get_has_alpha():
-        return pixbuf
-    w, h = pixbuf.get_width(), pixbuf.get_height()
+    oriented = pixbuf.apply_embedded_orientation()
+    src = oriented if oriented is not None else pixbuf
+    if not src.get_has_alpha():
+        return src
+    w, h = src.get_width(), src.get_height()
     bg = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, w, h)
     if bg is None:
-        return pixbuf
+        return src
     bg.fill(0xFFFFFFFF)
-    pixbuf.composite(
+    src.composite(
         bg,
         0,
         0,
@@ -426,26 +525,93 @@ def _flatten_pixbuf_rgb(pixbuf: GdkPixbuf.Pixbuf) -> GdkPixbuf.Pixbuf:
     return bg
 
 
-def _convert_picture_single(src: Path, target: To) -> Path:
+def _pil_to_rgb(img: Any) -> Any:
+    """Apply EXIF orientation and flatten alpha/palette modes cleanly onto white RGB."""
+    from PIL import Image, ImageOps
+
+    img = ImageOps.exif_transpose(img)
+    if img.mode in ("RGBA", "LA", "PA", "RGBa") or (
+        img.mode == "P" and "transparency" in img.info
+    ):
+        rgba = img.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.split()[3])
+        return bg
+    if img.mode == "RGB":
+        return img.copy()
+    return img.convert("RGB")
+
+
+def _pixbuf_to_pil(pixbuf: GdkPixbuf.Pixbuf) -> Any:
+    from PIL import Image
+
+    oriented = pixbuf.apply_embedded_orientation()
+    src = oriented if oriented is not None else pixbuf
+    mode = "RGBA" if src.get_has_alpha() else "RGB"
+    return Image.frombytes(
+        mode,
+        (src.get_width(), src.get_height()),
+        src.get_pixels(),
+        "raw",
+        mode,
+        src.get_rowstride(),
+    )
+
+
+def _load_pil_image(src: Path) -> Any:
+    from PIL import Image
+
+    if src.suffix.lower() == ".svg":
+        pb = GdkPixbuf.Pixbuf.new_from_file(str(src))
+        if pb is None:
+            raise RuntimeError("Could not read SVG image")
+        return _pixbuf_to_pil(pb)
+    with Image.open(src) as img:
+        img.load()
+        return img.copy()
+
+
+def _convert_picture_single(
+    src: Path,
+    target: To,
+    stop_event: threading.Event,
+) -> Path:
+    src = Path(os.path.abspath(src))
     dest = _unique_out_path(src, target.ext)
+    is_svg = src.suffix.lower() == ".svg"
 
     if target is To.WEBP:
         if _has_pillow():
-            from PIL import Image
+            from PIL import ImageOps
 
-            with Image.open(src) as img:
+            img = _load_pil_image(src)
+            try:
+                img = ImageOps.exif_transpose(img)
                 img.save(dest, format="WEBP", quality=90)
+            finally:
+                img.close()
             return dest
         ffmpeg = _find_ffmpeg()
         if ffmpeg is None:
             raise RuntimeError("WebP needs Pillow or ffmpeg")
-        proc = subprocess.run(
-            [ffmpeg, "-y", "-nostats", "-loglevel", "error", "-i", str(src), str(dest)],
-            capture_output=True,
-            timeout=CMD_TIMEOUT_S,
-            check=False,
-        )
-        if proc.returncode != 0 or not dest.exists():
+        if is_svg:
+            with tempfile.TemporaryDirectory(prefix="pillqube-svg-") as tmp_str:
+                tmp_png = Path(tmp_str) / "in.png"
+                pb = GdkPixbuf.Pixbuf.new_from_file(str(src))
+                if pb is None:
+                    raise RuntimeError("Could not read SVG image")
+                pb.savev(str(tmp_png), "png", [], [])
+                ret = _run_cancellable_cmd(
+                    [ffmpeg, "-y", "-nostats", "-loglevel", "error", "-i", str(tmp_png), str(dest)],
+                    stop_event,
+                )
+        else:
+            ret = _run_cancellable_cmd(
+                [ffmpeg, "-y", "-nostats", "-loglevel", "error", "-i", str(src), str(dest)],
+                stop_event,
+            )
+        if ret != 0 or not dest.exists():
+            dest.unlink(missing_ok=True)
             raise RuntimeError("ffmpeg could not write WebP")
         return dest
 
@@ -453,32 +619,42 @@ def _convert_picture_single(src: Path, target: To) -> Path:
         return _convert_pictures_to_pdf([src], dest)
 
     if _has_pillow():
-        from PIL import Image
+        from PIL import ImageOps
 
-        with Image.open(src) as img:
+        img = _load_pil_image(src)
+        try:
             if target is To.JPG:
-                if img.mode in ("RGBA", "LA", "P"):
-                    rgba = img.convert("RGBA")
-                    bg = Image.new("RGB", rgba.size, (255, 255, 255))
-                    bg.paste(rgba, mask=rgba.split()[3])
-                    bg.save(dest, format="JPEG", quality=92)
-                else:
-                    img.convert("RGB").save(dest, format="JPEG", quality=92)
+                rgb = _pil_to_rgb(img)
+                try:
+                    rgb.save(dest, format="JPEG", quality=92)
+                finally:
+                    rgb.close()
             elif target is To.PNG:
+                img = ImageOps.exif_transpose(img)
                 img.save(dest, format="PNG")
             elif target is To.BMP:
-                img.convert("RGB").save(dest, format="BMP")
+                rgb = _pil_to_rgb(img)
+                try:
+                    rgb.save(dest, format="BMP")
+                finally:
+                    rgb.close()
+            else:
+                raise RuntimeError(f"Unsupported format: {target.label}")
+        finally:
+            img.close()
         return dest
 
     pixbuf = GdkPixbuf.Pixbuf.new_from_file(str(src))
     if pixbuf is None:
         raise RuntimeError("Could not read image")
+    oriented = pixbuf.apply_embedded_orientation()
+    src_pb = oriented if oriented is not None else pixbuf
     if target is To.JPG:
-        _flatten_pixbuf_rgb(pixbuf).savev(str(dest), "jpeg", ["quality"], ["92"])
+        _flatten_pixbuf_rgb(src_pb).savev(str(dest), "jpeg", ["quality"], ["92"])
     elif target is To.PNG:
-        pixbuf.savev(str(dest), "png", [], [])
+        src_pb.savev(str(dest), "png", [], [])
     elif target is To.BMP:
-        _flatten_pixbuf_rgb(pixbuf).savev(str(dest), "bmp", [], [])
+        _flatten_pixbuf_rgb(src_pb).savev(str(dest), "bmp", [], [])
     else:
         raise RuntimeError(f"Unsupported format: {target.label}")
     return dest
@@ -486,19 +662,14 @@ def _convert_picture_single(src: Path, target: To) -> Path:
 
 def _convert_pictures_to_pdf(sources: list[Path], dest: Path) -> Path:
     if _has_pillow():
-        from PIL import Image
-
         pages: list[Any] = []
         try:
             for src in sources:
-                with Image.open(src) as img:
-                    if img.mode in ("RGBA", "LA", "P"):
-                        rgba = img.convert("RGBA")
-                        bg = Image.new("RGB", rgba.size, (255, 255, 255))
-                        bg.paste(rgba, mask=rgba.split()[3])
-                        pages.append(bg)
-                    else:
-                        pages.append(img.convert("RGB").copy())
+                raw_img = _load_pil_image(Path(os.path.abspath(src)))
+                try:
+                    pages.append(_pil_to_rgb(raw_img))
+                finally:
+                    raw_img.close()
             if not pages:
                 raise RuntimeError("No readable images")
             pages[0].save(
@@ -508,6 +679,9 @@ def _convert_pictures_to_pdf(sources: list[Path], dest: Path) -> Path:
                 append_images=pages[1:],
             )
             return dest
+        except Exception:
+            dest.unlink(missing_ok=True)
+            raise
         finally:
             for page in pages:
                 try:
@@ -519,7 +693,8 @@ def _convert_pictures_to_pdf(sources: list[Path], dest: Path) -> Path:
     for src in sources:
         pb = GdkPixbuf.Pixbuf.new_from_file(str(src))
         if pb is not None:
-            pixbufs.append(pb)
+            oriented = pb.apply_embedded_orientation()
+            pixbufs.append(oriented if oriented is not None else pb)
     if not pixbufs:
         raise RuntimeError("No readable images")
 
@@ -529,19 +704,24 @@ def _convert_pictures_to_pdf(sources: list[Path], dest: Path) -> Path:
         pixbufs[0].get_height() * 0.75,
     )
     cr = cairo.Context(surface)
-    for idx, pb in enumerate(pixbufs):
-        w_pt = pb.get_width() * 0.75
-        h_pt = pb.get_height() * 0.75
-        if idx > 0:
-            surface.set_size(w_pt, h_pt)
-        cr.save()
-        cr.scale(0.75, 0.75)
-        Gdk.cairo_set_source_pixbuf(cr, pb, 0.0, 0.0)
-        cr.paint()
-        cr.restore()
-        cr.show_page()
-    surface.finish()
-    return dest
+    try:
+        for idx, pb in enumerate(pixbufs):
+            w_pt = pb.get_width() * 0.75
+            h_pt = pb.get_height() * 0.75
+            if idx > 0:
+                surface.set_size(w_pt, h_pt)
+            cr.save()
+            cr.scale(0.75, 0.75)
+            Gdk.cairo_set_source_pixbuf(cr, pb, 0.0, 0.0)
+            cr.paint()
+            cr.restore()
+            cr.show_page()
+        surface.finish()
+        return dest
+    except Exception:
+        surface.finish()
+        dest.unlink(missing_ok=True)
+        raise
 
 
 def _media_duration_s(src: Path) -> float:
@@ -565,8 +745,10 @@ def _media_duration_s(src: Path) -> float:
             timeout=5.0,
             check=False,
         )
-        if proc.returncode == 0 and proc.stdout.strip():
-            return max(0.0, float(proc.stdout.strip()))
+        raw = proc.stdout.strip()
+        if proc.returncode == 0 and raw:
+            val = float(raw)
+            return max(0.0, val) if math.isfinite(val) else 0.0
     except (subprocess.SubprocessError, ValueError, OSError):
         pass
     return 0.0
@@ -582,6 +764,7 @@ def _convert_media_ffmpeg(
     if ffmpeg is None:
         raise RuntimeError("Needs ffmpeg (free)")
 
+    src = Path(os.path.abspath(src))
     dest = _unique_out_path(src, target.ext)
     duration_s = _media_duration_s(src)
 
@@ -592,32 +775,43 @@ def _convert_media_ffmpeg(
         To.OGG: ["-vn", "-c:a", "libvorbis", "-q:a", "5"],
         To.M4A: ["-vn", "-c:a", "aac", "-b:a", "192k"],
         To.MP4: [
+            "-vf",
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2",
             "-c:v",
             "libx264",
             "-preset",
             "veryfast",
             "-crf",
             "23",
+            "-pix_fmt",
+            "yuv420p",
             "-c:a",
             "aac",
             "-b:a",
             "160k",
+            "-sn",
             "-movflags",
             "+faststart",
         ],
         To.MKV: [
+            "-vf",
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2",
             "-c:v",
             "libx264",
             "-preset",
             "veryfast",
             "-crf",
             "23",
+            "-pix_fmt",
+            "yuv420p",
             "-c:a",
             "aac",
             "-b:a",
             "160k",
         ],
         To.WEBM: [
+            "-vf",
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2",
             "-c:v",
             "libvpx-vp9",
             "-crf",
@@ -628,8 +822,9 @@ def _convert_media_ffmpeg(
             "libopus",
             "-b:a",
             "128k",
+            "-sn",
         ],
-        To.GIF: ["-vf", "fps=12,scale=640:-1:flags=lanczos"],
+        To.GIF: ["-an", "-vf", "fps=12,scale='min(640,iw)':-1:flags=lanczos"],
     }
     args = codec_args.get(target)
     if args is None:
@@ -648,38 +843,55 @@ def _convert_media_ffmpeg(
         *args,
         str(dest),
     ]
+    deadline = time.monotonic() + CMD_TIMEOUT_S
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
-        text=True,
-        bufsize=1,
+        start_new_session=True,
     )
+    buf = bytearray()
     try:
         assert proc.stdout is not None
-        for line in proc.stdout:
+        fd = proc.stdout.fileno()
+        eof = False
+        while not eof:
             if stop_event.is_set():
-                proc.terminate()
-                try:
-                    proc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=2.0)
+                _terminate_proc_group(proc)
                 dest.unlink(missing_ok=True)
                 raise InterruptedError("cancelled")
-            if duration_s > 0.0 and line.startswith("out_time_us="):
-                raw_us = line.split("=", 1)[1].strip()
-                if raw_us.isdigit():
-                    cur_s = int(raw_us) / 1_000_000.0
-                    on_file_progress(min(0.99, cur_s / duration_s))
-        ret = proc.wait(timeout=CMD_TIMEOUT_S)
-    except InterruptedError:
+            if time.monotonic() >= deadline:
+                _terminate_proc_group(proc)
+                dest.unlink(missing_ok=True)
+                raise TimeoutError("Conversion timed out")
+            readable, _w, _e = select.select([fd], [], [], 0.2)
+            if not readable:
+                if proc.poll() is not None:
+                    break
+                continue
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                eof = True
+                continue
+            buf.extend(chunk)
+            while True:
+                nl = buf.find(b"\n")
+                if nl == -1:
+                    break
+                line = bytes(buf[:nl]).decode("ascii", errors="ignore").strip()
+                del buf[: nl + 1]
+                if duration_s > 0.0 and line.startswith("out_time_us="):
+                    raw_us = line.split("=", 1)[1].strip()
+                    if _ASCII_DIGITS_RE.fullmatch(raw_us):
+                        cur_s = int(raw_us) / 1_000_000.0
+                        on_file_progress(min(0.99, cur_s / duration_s))
+
+        remaining = max(0.2, deadline - time.monotonic())
+        ret = proc.wait(timeout=remaining)
+    except (InterruptedError, TimeoutError):
         raise
     except Exception:
-        try:
-            proc.kill()
-        except OSError:
-            pass
+        _terminate_proc_group(proc)
         dest.unlink(missing_ok=True)
         raise
 
@@ -690,37 +902,56 @@ def _convert_media_ffmpeg(
     return dest
 
 
-def _convert_document_libreoffice(src: Path, kind: Kind, target: To) -> Path:
+def _convert_document_libreoffice(
+    src: Path,
+    kind: Kind,
+    target: To,
+    stop_event: threading.Event,
+) -> Path:
     lo = _find_libreoffice()
     if lo is None:
         raise RuntimeError("Needs LibreOffice (free)")
 
+    src = Path(os.path.abspath(src))
     with tempfile.TemporaryDirectory(prefix="pillqube-lo-") as tmp_str:
         tmp_dir = Path(tmp_str)
+        in_dir = tmp_dir / "in"
+        out_dir = tmp_dir / "out"
+        in_dir.mkdir()
+        out_dir.mkdir()
+
+        # Always convert from an isolated copy so the original file is never locked or modified.
+        safe_name = f"input{src.suffix.lower()}" if src.name.startswith("-") else src.name
+        work_src = in_dir / safe_name
+        shutil.copy2(src, work_src)
+
         profile_uri = (tmp_dir / "profile").as_uri()
         cmd = [
             lo,
             "--headless",
+            "--norestore",
+            "--nolockcheck",
+            "--nodefault",
+            "--nofirststartwizard",
             f"-env:UserInstallation={profile_uri}",
         ]
         if kind is Kind.PDF:
             cmd.append("--infilter=writer_pdf_import")
-        cmd.extend(["--convert-to", target.ext, "--outdir", str(tmp_dir), str(src)])
+        cmd.extend(["--convert-to", target.ext, "--outdir", str(out_dir), str(work_src)])
 
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            timeout=CMD_TIMEOUT_S,
-            check=False,
-        )
-        if proc.returncode != 0:
+        ret = _run_cancellable_cmd(cmd, stop_event, timeout_s=CMD_TIMEOUT_S)
+        if ret != 0:
             raise RuntimeError("LibreOffice couldn't convert this file")
 
-        expected = tmp_dir / f"{src.stem}.{target.ext}"
+        expected = out_dir / f"{work_src.stem}.{target.ext}"
         if expected.is_file():
             produced = expected
         else:
-            matches = [p for p in tmp_dir.iterdir() if p.is_file() and p.suffix.lower() == f".{target.ext}"]
+            matches = [
+                p
+                for p in out_dir.iterdir()
+                if p.is_file() and p.suffix.lower() == f".{target.ext}"
+            ]
             if not matches:
                 raise RuntimeError("LibreOffice produced no output file")
             produced = matches[0]
@@ -730,24 +961,28 @@ def _convert_document_libreoffice(src: Path, kind: Kind, target: To) -> Path:
         return dest
 
 
-def _convert_pdf_to_png(src: Path) -> list[Path]:
+def _convert_pdf_to_png(src: Path, stop_event: threading.Event) -> list[Path]:
     ppm = _find_pdftoppm()
     if ppm is None:
         raise RuntimeError("Needs pdftoppm (poppler-utils)")
 
+    src = Path(os.path.abspath(src))
     with tempfile.TemporaryDirectory(prefix="pillqube-pdf-") as tmp_str:
         tmp_dir = Path(tmp_str)
         prefix = tmp_dir / "page"
-        proc = subprocess.run(
+        ret = _run_cancellable_cmd(
             [ppm, "-png", "-r", "150", str(src), str(prefix)],
-            capture_output=True,
-            timeout=CMD_TIMEOUT_S,
-            check=False,
+            stop_event,
+            timeout_s=CMD_TIMEOUT_S,
         )
-        if proc.returncode != 0:
+        if ret != 0:
             raise RuntimeError("Could not render PDF pages")
 
-        pages = sorted(tmp_dir.glob("page-*.png"))
+        def _page_sort_key(path: Path) -> tuple[int, str]:
+            tail = path.stem.rsplit("-", 1)[-1]
+            return (int(tail), path.name) if _ASCII_DIGITS_RE.fullmatch(tail) else (0, path.name)
+
+        pages = sorted(tmp_dir.glob("page-*.png"), key=_page_sort_key)
         if not pages:
             raise RuntimeError("No PDF pages found")
 
@@ -764,24 +999,45 @@ def _convert_pdf_to_png(src: Path) -> list[Path]:
         return saved
 
 
+def _convert_pdf_to_txt(src: Path, stop_event: threading.Event) -> Path:
+    pdftotext = _find_pdftotext()
+    if pdftotext is None:
+        return _convert_document_libreoffice(src, Kind.PDF, To.TXT, stop_event)
+
+    src = Path(os.path.abspath(src))
+    dest = _unique_out_path(src, "txt")
+    ret = _run_cancellable_cmd(
+        [pdftotext, str(src), str(dest)],
+        stop_event,
+        timeout_s=CMD_TIMEOUT_S,
+    )
+    if ret != 0 or not dest.exists():
+        dest.unlink(missing_ok=True)
+        raise RuntimeError("Could not extract text from PDF")
+    return dest
+
+
 # --- Screenshot capture & thumbnails ---
 
 
-def _save_screenshot_pixbuf(pixbuf: GdkPixbuf.Pixbuf, copy_to_clip: bool) -> Path:
+def _save_screenshot_atomic(pixbuf: GdkPixbuf.Pixbuf) -> Path:
     SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y-%m-%d %H-%M-%S")
     base = SCREENSHOTS_DIR / f"Screenshot {stamp}.png"
     target = _unique_out_path(base, "png") if base.exists() else base
-    pixbuf.savev(str(target), "png", [], [])
-
-    if copy_to_clip:
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(SCREENSHOTS_DIR), prefix=".pq-shot-", suffix=".png"
+    )
+    os.close(fd)
+    try:
+        pixbuf.savev(tmp_name, "png", [], [])
+        os.replace(tmp_name, target)
+    except Exception:
         try:
-            clip = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
-            if clip is not None:
-                clip.set_image(pixbuf)
-                clip.store()
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("screenshot clipboard copy failed: %s", exc)
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return target
 
 
@@ -792,7 +1048,11 @@ def _grab_root_pixbuf() -> Optional[GdkPixbuf.Pixbuf]:
     w, h = root.get_width(), root.get_height()
     if w <= 0 or h <= 0:
         return None
-    return Gdk.pixbuf_get_from_window(root, 0, 0, w, h)
+    try:
+        return Gdk.pixbuf_get_from_window(root, 0, 0, w, h)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("root screenshot capture failed: %s", exc)
+        return None
 
 
 def _grab_current_monitor_pixbuf() -> Optional[GdkPixbuf.Pixbuf]:
@@ -811,44 +1071,24 @@ def _grab_current_monitor_pixbuf() -> Optional[GdkPixbuf.Pixbuf]:
             display.get_monitor(0) if display.get_n_monitors() > 0 else None
         )
     if mon is None:
-        return Gdk.pixbuf_get_from_window(root, 0, 0, rw, rh)
+        return _grab_root_pixbuf()
     geo = mon.get_geometry()
     x = max(0, min(rw - 1, geo.x))
     y = max(0, min(rh - 1, geo.y))
     w = max(1, min(rw - x, geo.width))
     h = max(1, min(rh - y, geo.height))
-    return Gdk.pixbuf_get_from_window(root, x, y, w, h)
-
-
-def _list_recent_screenshots(limit: int = SHOWN_SHOTS) -> list[tuple[Path, bytes]]:
-    if not SCREENSHOTS_DIR.is_dir():
-        return []
-    candidates: list[tuple[float, Path]] = []
     try:
-        for entry in SCREENSHOTS_DIR.iterdir():
-            if not entry.is_file() or entry.suffix.lower() not in _SHOT_EXTS:
-                continue
-            try:
-                st = entry.stat()
-            except OSError:
-                continue
-            if 0 < st.st_size <= MAX_THUMB_SOURCE_BYTES:
-                candidates.append((st.st_mtime, entry))
-    except OSError:
-        return []
-
-    candidates.sort(key=lambda pair: pair[0], reverse=True)
-    out: list[tuple[Path, bytes]] = []
-    for _mtime, path in candidates[:limit]:
-        try:
-            out.append((path, path.read_bytes()))
-        except OSError:
-            continue
-    return out
+        return Gdk.pixbuf_get_from_window(root, x, y, w, h)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("monitor screenshot capture failed: %s", exc)
+        return None
 
 
 def _decode_thumb(raw_bytes: bytes, target_px: int = THUMB_MAX_PX) -> Optional[GdkPixbuf.Pixbuf]:
+    if not raw_bytes:
+        return None
     loader = GdkPixbuf.PixbufLoader()
+    closed = False
 
     def _on_size(ldr: GdkPixbuf.PixbufLoader, w: int, h: int) -> None:
         if w <= 0 or h <= 0 or (w <= target_px and h <= target_px):
@@ -860,13 +1100,56 @@ def _decode_thumb(raw_bytes: bytes, target_px: int = THUMB_MAX_PX) -> Optional[G
     try:
         loader.write(raw_bytes)
         loader.close()
-        return loader.get_pixbuf()
+        closed = True
+        pb = loader.get_pixbuf()
+        if pb is None:
+            return None
+        oriented = pb.apply_embedded_orientation()
+        return oriented if oriented is not None else pb
     except GLib.Error:
-        try:
-            loader.close()
-        except GLib.Error:
-            pass
         return None
+    finally:
+        if not closed:
+            try:
+                loader.close()
+            except GLib.Error:
+                pass
+
+
+def _load_recent_shot_thumbs(limit: int = SHOWN_SHOTS) -> list[tuple[Path, GdkPixbuf.Pixbuf]]:
+    """Background worker: read bounded image bytes and decode compact thumbnails off UI thread."""
+    if not SCREENSHOTS_DIR.is_dir():
+        return []
+    candidates: list[tuple[float, Path]] = []
+    try:
+        for entry in SCREENSHOTS_DIR.iterdir():
+            if entry.name.startswith(".") or entry.suffix.lower() not in _SHOT_EXTS:
+                continue
+            try:
+                st = entry.stat()
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and 0 < st.st_size <= MAX_THUMB_SOURCE_BYTES:
+                candidates.append((st.st_mtime, entry))
+    except OSError:
+        return []
+
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    out: list[tuple[Path, GdkPixbuf.Pixbuf]] = []
+    for _mtime, path in candidates[: limit * 3]:
+        if len(out) >= limit:
+            break
+        try:
+            with path.open("rb") as handle:
+                raw = handle.read(MAX_THUMB_SOURCE_BYTES + 1)
+            if not raw or len(raw) > MAX_THUMB_SOURCE_BYTES:
+                continue
+        except OSError:
+            continue
+        thumb = _decode_thumb(raw, THUMB_MAX_PX)
+        if thumb is not None:
+            out.append((path, thumb))
+    return out
 
 
 def _rounded_rect(
@@ -920,6 +1203,10 @@ class _AreaPickerWindow(Gtk.Window):
         self.set_default_size(w, h)
         self.resize(w, h)
 
+        display = Gdk.Display.get_default()
+        if display is not None and display.get_n_monitors() == 1:
+            self.fullscreen()
+
         self._canvas = Gtk.DrawingArea()
         self._canvas.set_size_request(w, h)
         self._canvas.set_can_focus(True)
@@ -935,6 +1222,7 @@ class _AreaPickerWindow(Gtk.Window):
         self._canvas.connect("button-release-event", self._on_release)
         self.connect("key-press-event", self._on_key_press)
         self.connect("realize", self._on_realize)
+        self.connect("destroy", self._on_destroyed)
         self.add(self._canvas)
         self.show_all()
         self._canvas.grab_focus()
@@ -948,29 +1236,63 @@ class _AreaPickerWindow(Gtk.Window):
             if cursor is not None:
                 gdk_win.set_cursor(cursor)
 
-    def _selection_rect(self) -> tuple[int, int, int, int]:
-        pw, ph = self._snapshot.get_width(), self._snapshot.get_height()
-        x0 = max(0, min(pw, int(round(min(self._start[0], self._cur[0])))))
-        y0 = max(0, min(ph, int(round(min(self._start[1], self._cur[1])))))
-        x1 = max(0, min(pw, int(round(max(self._start[0], self._cur[0])))))
-        y1 = max(0, min(ph, int(round(max(self._start[1], self._cur[1])))))
+    def _selection_rect_widget(self) -> tuple[float, float, float, float]:
+        aw = float(max(1, self._canvas.get_allocated_width()))
+        ah = float(max(1, self._canvas.get_allocated_height()))
+        x0 = max(0.0, min(aw, min(self._start[0], self._cur[0])))
+        y0 = max(0.0, min(ah, min(self._start[1], self._cur[1])))
+        x1 = max(0.0, min(aw, max(self._start[0], self._cur[0])))
+        y1 = max(0.0, min(ah, max(self._start[1], self._cur[1])))
         return (x0, y0, x1 - x0, y1 - y0)
 
-    def _finish(self, result: Optional[GdkPixbuf.Pixbuf]) -> None:
+    def _selection_rect_pixbuf(self) -> tuple[int, int, int, int]:
+        aw = float(max(1, self._canvas.get_allocated_width()))
+        ah = float(max(1, self._canvas.get_allocated_height()))
+        pw, ph = self._snapshot.get_width(), self._snapshot.get_height()
+        sx = float(pw) / aw
+        sy = float(ph) / ah
+        wx, wy, ww, wh = self._selection_rect_widget()
+        x0 = max(0, min(pw, int(round(wx * sx))))
+        y0 = max(0, min(ph, int(round(wy * sy))))
+        x1 = max(0, min(pw, int(round((wx + ww) * sx))))
+        y1 = max(0, min(ph, int(round((wy + wh) * sy))))
+        return (x0, y0, x1 - x0, y1 - y0)
+
+    def _finish(
+        self,
+        result: Optional[GdkPixbuf.Pixbuf],
+        *,
+        from_destroy: bool = False,
+    ) -> None:
         if self._finished:
             return
         self._finished = True
-        self.destroy()
-        self._on_done(result)
+        callback = self._on_done
+        if not from_destroy:
+            self.destroy()
+        callback(result)
 
     def cancel(self) -> None:
         self._finish(None)
 
-    def _on_draw(self, widget: Gtk.DrawingArea, cr: cairo.Context) -> bool:
-        aw = float(widget.get_allocated_width())
-        ah = float(widget.get_allocated_height())
+    def _on_destroyed(self, _widget: Gtk.Widget) -> None:
+        self._finish(None, from_destroy=True)
+
+    def _paint_snapshot(self, cr: cairo.Context, aw: float, ah: float) -> None:
+        pw = float(self._snapshot.get_width())
+        ph = float(self._snapshot.get_height())
+        if pw <= 0.0 or ph <= 0.0:
+            return
+        cr.save()
+        cr.scale(aw / pw, ah / ph)
         Gdk.cairo_set_source_pixbuf(cr, self._snapshot, 0.0, 0.0)
         cr.paint()
+        cr.restore()
+
+    def _on_draw(self, widget: Gtk.DrawingArea, cr: cairo.Context) -> bool:
+        aw = float(max(1, widget.get_allocated_width()))
+        ah = float(max(1, widget.get_allocated_height()))
+        self._paint_snapshot(cr, aw, ah)
 
         # Dimmed veil over the entire snapshot
         cr.set_source_rgba(0.0, 0.0, 0.0, 0.42)
@@ -978,13 +1300,13 @@ class _AreaPickerWindow(Gtk.Window):
         cr.fill()
 
         if self._dragging:
-            x, y, w, h = self._selection_rect()
-            if w > 0 and h > 0:
+            wx, wy, ww, wh = self._selection_rect_widget()
+            px, py, pw, ph = self._selection_rect_pixbuf()
+            if ww > 0.0 and wh > 0.0:
                 cr.save()
-                cr.rectangle(float(x), float(y), float(w), float(h))
+                cr.rectangle(wx, wy, ww, wh)
                 cr.clip()
-                Gdk.cairo_set_source_pixbuf(cr, self._snapshot, 0.0, 0.0)
-                cr.paint()
+                self._paint_snapshot(cr, aw, ah)
                 cr.restore()
 
                 cr.set_source_rgba(
@@ -994,20 +1316,19 @@ class _AreaPickerWindow(Gtk.Window):
                     1.0,
                 )
                 cr.set_line_width(2.0)
-                cr.rectangle(float(x) + 1.0, float(y) + 1.0, max(0.0, float(w) - 2.0), max(0.0, float(h) - 2.0))
+                cr.rectangle(wx + 1.0, wy + 1.0, max(0.0, ww - 2.0), max(0.0, wh - 2.0))
                 cr.stroke()
 
-                # Size badge
-                label = f"{w} × {h}"
+                label = f"{pw} × {ph}"
                 cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
                 cr.set_font_size(12.0)
                 ext = cr.text_extents(label)
                 bw = ext.x_advance + 14.0
                 bh = 22.0
-                bx = float(x)
-                by = float(y) - bh - 6.0
+                bx = max(6.0, min(aw - bw - 6.0, wx))
+                by = wy - bh - 6.0
                 if by < 6.0:
-                    by = float(y) + 6.0
+                    by = min(ah - bh - 6.0, wy + 6.0)
                 _rounded_rect(cr, bx, by, bw, bh, 6.0)
                 cr.set_source_rgba(0.08, 0.08, 0.10, 0.85)
                 cr.fill()
@@ -1060,7 +1381,7 @@ class _AreaPickerWindow(Gtk.Window):
         if event.button != 1 or not self._dragging:
             return False
         self._cur = (event.x, event.y)
-        x, y, w, h = self._selection_rect()
+        x, y, w, h = self._selection_rect_pixbuf()
         if w >= 4 and h >= 4:
             cropped = self._snapshot.new_subpixbuf(x, y, w, h).copy()
             self._finish(cropped)
@@ -1091,850 +1412,4 @@ class ToolsPanel(BasePanel):
 
         self._theme_sig: Optional[tuple[Rgba, Rgba, Rgba, Rgba]] = None
         self._css_provider = Gtk.CssProvider()
-        self._css_attached: bool = False
-
-    def _theme(self) -> config_mod.Theme:
-        cfg = getattr(self.app, "config", None)
-        return cfg.active_theme() if cfg is not None else config_mod.Theme()
-
-    def _shot_copy_enabled(self) -> bool:
-        cfg = getattr(self.app, "config", None)
-        return bool(cfg.screenshots.copy) if cfg is not None else True
-
-    def _shot_hotkey_text(self) -> str:
-        cfg = getattr(self.app, "config", None)
-        if cfg is None:
-            return ""
-        return format_hotkey(cfg.screenshots.key)
-
-    def _push_note(self, title: str, detail: str, icon_name: str) -> None:
-        push = getattr(self.app, "push_popup", None)
-        if callable(push):
-            push(PopupKind.note(title, detail, icon_name=icon_name))
-
-    # --- Theme & CSS ---
-
-    def _apply_css(self) -> None:
-        theme = self._theme()
-        sig = (theme.tint, theme.text, theme.subtext, theme.accent)
-        if sig == self._theme_sig:
-            return
-        self._theme_sig = sig
-
-        card_bg = Rgba(theme.text.r, theme.text.g, theme.text.b, 0x12)
-        btn_bg = Rgba(theme.text.r, theme.text.g, theme.text.b, 0x1C)
-        btn_hover = Rgba(theme.text.r, theme.text.g, theme.text.b, 0x2A)
-        icon_hover = Rgba(theme.text.r, theme.text.g, theme.text.b, 0x18)
-
-        css = f"""
-        .pq-tool-card {{
-            background-color: {card_bg.to_css()};
-            border-radius: 16px;
-            padding: 12px 14px;
-        }}
-        .pq-tool-head {{
-            color: {theme.text.to_css()};
-            font-size: 12.5px;
-            font-weight: 600;
-        }}
-        .pq-tool-key {{
-            color: {theme.subtext.to_css()};
-            font-size: 10.5px;
-        }}
-        .pq-tool-name {{
-            color: {theme.text.to_css()};
-            font-size: 13px;
-            font-weight: 600;
-        }}
-        .pq-tool-sub {{
-            color: {theme.subtext.to_css()};
-            font-size: 11.5px;
-        }}
-        .pq-tool-btn {{
-            background-image: none;
-            background-color: {btn_bg.to_css()};
-            color: {theme.text.to_css()};
-            border: none;
-            border-radius: 16px;
-            padding: 4px 12px;
-            font-size: 12px;
-            font-weight: 600;
-            min-height: 30px;
-        }}
-        .pq-tool-btn:hover {{
-            background-color: {btn_hover.to_css()};
-        }}
-        .pq-tool-chip {{
-            background-image: none;
-            background-color: {btn_bg.to_css()};
-            color: {theme.text.to_css()};
-            border: none;
-            border-radius: 14px;
-            padding: 3px 13px;
-            font-size: 12px;
-            font-weight: 600;
-            min-height: 26px;
-        }}
-        .pq-tool-chip:hover {{
-            background-color: {btn_hover.to_css()};
-        }}
-        .pq-tool-corner {{
-            background-image: none;
-            background-color: transparent;
-            color: {theme.subtext.to_css()};
-            border: none;
-            border-radius: 8px;
-            min-width: 24px;
-            min-height: 24px;
-            padding: 0;
-        }}
-        .pq-tool-corner:hover {{
-            background-color: {icon_hover.to_css()};
-            color: {theme.text.to_css()};
-        }}
-        .pq-tool-shot {{
-            background-color: {card_bg.to_css()};
-            border-radius: 8px;
-            padding: 3px;
-        }}
-        .pq-tool-shot:hover {{
-            background-color: {btn_hover.to_css()};
-        }}
-        .pq-tool-progress trough {{
-            background-color: {icon_hover.to_css()};
-            border-radius: 3px;
-            min-height: 6px;
-        }}
-        .pq-tool-progress progress {{
-            background-color: {theme.accent.to_css()};
-            border-radius: 3px;
-            min-height: 6px;
-        }}
-        .pq-tool-flow child {{
-            padding: 0;
-            background: transparent;
-            border: none;
-        }}
-        """
-        try:
-            self._css_provider.load_from_data(css.encode("utf-8"))
-        except GLib.Error as exc:
-            logger.debug("tools CSS update failed: %s", exc)
-
-    # --- UI construction ---
-
-    def build(self) -> Gtk.Widget:
-        screen = Gdk.Screen.get_default()
-        if screen is not None and not self._css_attached:
-            Gtk.StyleContext.add_provider_for_screen(
-                screen,
-                self._css_provider,
-                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
-            )
-            self._css_attached = True
-
-        root = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-
-        # Left card: Screenshots
-        shot_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        shot_card.get_style_context().add_class("pq-tool-card")
-        shot_card.set_size_request(SHOT_CARD_W_PX, -1)
-        shot_card.set_hexpand(False)
-
-        shot_head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        shot_title = Gtk.Label(label="Screenshot")
-        shot_title.get_style_context().add_class("pq-tool-head")
-        shot_title.set_xalign(0.0)
-        self._shot_key_lbl = Gtk.Label()
-        self._shot_key_lbl.get_style_context().add_class("pq-tool-key")
-        self._shot_key_lbl.set_xalign(1.0)
-        folder_btn = Gtk.Button()
-        folder_btn.set_relief(Gtk.ReliefStyle.NONE)
-        folder_btn.set_focus_on_click(False)
-        folder_btn.get_style_context().add_class("pq-tool-corner")
-        folder_btn.set_tooltip_text("Open screenshots folder")
-        folder_icon = Gtk.Image.new_from_icon_name("folder-open-symbolic", Gtk.IconSize.MENU)
-        folder_icon.set_pixel_size(13)
-        folder_btn.set_image(folder_icon)
-        folder_btn.connect("clicked", self._on_open_shots_folder)
-        shot_head.pack_start(shot_title, False, False, 0)
-        shot_head.pack_start(self._shot_key_lbl, True, True, 0)
-        shot_head.pack_end(folder_btn, False, False, 0)
-
-        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        btn_row.set_homogeneous(True)
-        area_btn = self._make_icon_btn("select-rectangular-symbolic", "Area", self._on_shot_area)
-        screen_btn = self._make_icon_btn("video-display-symbolic", "Screen", self._on_shot_screen)
-        btn_row.pack_start(area_btn, True, True, 0)
-        btn_row.pack_start(screen_btn, True, True, 0)
-
-        self._shots_stack = Gtk.Stack()
-        self._shots_stack.set_transition_type(Gtk.StackTransitionType.NONE)
-        self._shots_stack.set_vexpand(True)
-
-        shots_empty = Gtk.Label(label="The last ones show here")
-        shots_empty.get_style_context().add_class("pq-tool-sub")
-        shots_empty.set_halign(Gtk.Align.CENTER)
-        shots_empty.set_valign(Gtk.Align.CENTER)
-        self._shots_stack.add_named(shots_empty, "empty")
-
-        self._shots_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        self._shots_row.set_homogeneous(True)
-        self._shots_row.set_vexpand(True)
-        self._shots_stack.add_named(self._shots_row, "list")
-
-        shot_card.pack_start(shot_head, False, False, 0)
-        shot_card.pack_start(btn_row, False, False, 0)
-        shot_card.pack_start(self._shots_stack, True, True, 0)
-
-        # Right card: File converter (accepts direct URI drops)
-        conv_drop = Gtk.EventBox()
-        conv_drop.set_visible_window(False)
-        conv_drop.set_hexpand(True)
-        conv_drop.drag_dest_set(Gtk.DestDefaults.ALL, [], Gdk.DragAction.COPY)
-        conv_drop.drag_dest_add_uri_targets()
-        conv_drop.connect("drag-data-received", self._on_convert_drop)
-
-        conv_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        conv_card.get_style_context().add_class("pq-tool-card")
-        conv_card.set_hexpand(True)
-
-        self._conv_stack = Gtk.Stack()
-        self._conv_stack.set_transition_type(Gtk.StackTransitionType.NONE)
-        self._conv_stack.set_vexpand(True)
-
-        # State 1: Empty
-        empty_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        empty_head = Gtk.Label(label="Convert files")
-        empty_head.get_style_context().add_class("pq-tool-head")
-        empty_head.set_xalign(0.0)
-        empty_icon = Gtk.Image.new_from_icon_name("document-save-symbolic", Gtk.IconSize.LARGE_TOOLBAR)
-        empty_icon.set_pixel_size(22)
-        empty_icon.set_margin_top(6)
-        self._empty_hint_lbl = Gtk.Label(label="Drop pictures, videos or documents here")
-        self._empty_hint_lbl.get_style_context().add_class("pq-tool-sub")
-        self._empty_hint_lbl.set_line_wrap(True)
-        self._empty_hint_lbl.set_justify(Gtk.Justification.CENTER)
-        choose_btn = Gtk.Button(label="Choose files")
-        choose_btn.set_relief(Gtk.ReliefStyle.NONE)
-        choose_btn.set_focus_on_click(False)
-        choose_btn.set_halign(Gtk.Align.CENTER)
-        choose_btn.get_style_context().add_class("pq-tool-btn")
-        choose_btn.connect("clicked", self._on_choose_files)
-        empty_page.pack_start(empty_head, False, False, 0)
-        empty_page.pack_start(empty_icon, False, False, 0)
-        empty_page.pack_start(self._empty_hint_lbl, False, False, 0)
-        empty_page.pack_end(choose_btn, False, False, 0)
-        self._conv_stack.add_named(empty_page, "empty")
-
-        # State 2: Ready
-        ready_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        ready_head = self._build_conv_header(on_clear=self._on_clear_work)
-        self._ready_name_lbl = Gtk.Label()
-        self._ready_name_lbl.get_style_context().add_class("pq-tool-name")
-        self._ready_name_lbl.set_xalign(0.0)
-        self._ready_name_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-        self._ready_hint_lbl = Gtk.Label()
-        self._ready_hint_lbl.get_style_context().add_class("pq-tool-sub")
-        self._ready_hint_lbl.set_xalign(0.0)
-        self._ready_hint_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-        self._formats_box = Gtk.FlowBox()
-        self._formats_box.set_selection_mode(Gtk.SelectionMode.NONE)
-        self._formats_box.set_column_spacing(6)
-        self._formats_box.set_row_spacing(6)
-        self._formats_box.set_max_children_per_line(6)
-        self._formats_box.set_valign(Gtk.Align.START)
-        self._formats_box.get_style_context().add_class("pq-tool-flow")
-        ready_page.pack_start(ready_head, False, False, 0)
-        ready_page.pack_start(self._ready_name_lbl, False, False, 0)
-        ready_page.pack_start(self._ready_hint_lbl, False, False, 0)
-        ready_page.pack_start(self._formats_box, True, True, 2)
-        self._conv_stack.add_named(ready_page, "ready")
-
-        # State 3: Running
-        run_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        run_head = Gtk.Label(label="Convert files")
-        run_head.get_style_context().add_class("pq-tool-head")
-        run_head.set_xalign(0.0)
-        self._run_name_lbl = Gtk.Label()
-        self._run_name_lbl.get_style_context().add_class("pq-tool-name")
-        self._run_name_lbl.set_xalign(0.0)
-        self._run_name_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-        self._run_status_lbl = Gtk.Label()
-        self._run_status_lbl.get_style_context().add_class("pq-tool-sub")
-        self._run_status_lbl.set_xalign(0.0)
-        self._run_bar = Gtk.ProgressBar()
-        self._run_bar.get_style_context().add_class("pq-tool-progress")
-        cancel_btn = Gtk.Button(label="Cancel")
-        cancel_btn.set_relief(Gtk.ReliefStyle.NONE)
-        cancel_btn.set_focus_on_click(False)
-        cancel_btn.set_halign(Gtk.Align.START)
-        cancel_btn.get_style_context().add_class("pq-tool-btn")
-        cancel_btn.connect("clicked", self._on_cancel_job)
-        run_page.pack_start(run_head, False, False, 0)
-        run_page.pack_start(self._run_name_lbl, False, False, 0)
-        run_page.pack_start(self._run_status_lbl, False, False, 0)
-        run_page.pack_start(self._run_bar, False, False, 4)
-        run_page.pack_end(cancel_btn, False, False, 0)
-        self._conv_stack.add_named(run_page, "running")
-
-        # State 4: Done
-        done_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        done_head = self._build_conv_header(on_clear=self._on_clear_work)
-        self._done_name_lbl = Gtk.Label()
-        self._done_name_lbl.get_style_context().add_class("pq-tool-name")
-        self._done_name_lbl.set_xalign(0.0)
-        self._done_name_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-        self._done_sub_lbl = Gtk.Label()
-        self._done_sub_lbl.get_style_context().add_class("pq-tool-sub")
-        self._done_sub_lbl.set_xalign(0.0)
-        self._done_sub_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-        done_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        done_btns.set_homogeneous(True)
-        show_btn = self._make_icon_btn("folder-open-symbolic", "Show it", self._on_show_made)
-        more_btn = Gtk.Button(label="More files")
-        more_btn.set_relief(Gtk.ReliefStyle.NONE)
-        more_btn.set_focus_on_click(False)
-        more_btn.get_style_context().add_class("pq-tool-btn")
-        more_btn.connect("clicked", self._on_choose_files)
-        done_btns.pack_start(show_btn, True, True, 0)
-        done_btns.pack_start(more_btn, True, True, 0)
-        done_page.pack_start(done_head, False, False, 0)
-        done_page.pack_start(self._done_name_lbl, False, False, 0)
-        done_page.pack_start(self._done_sub_lbl, False, False, 0)
-        done_page.pack_end(done_btns, False, False, 0)
-        self._conv_stack.add_named(done_page, "done")
-
-        conv_card.pack_start(self._conv_stack, True, True, 0)
-        conv_drop.add(conv_card)
-
-        root.pack_start(shot_card, False, False, 0)
-        root.pack_start(conv_drop, True, True, 0)
-
-        self._apply_css()
-        root.show_all()
-        self._refresh_shots_ui()
-        self._refresh_converter_ui()
-        return root
-
-    def _build_conv_header(self, on_clear: Callable[[Gtk.Button], None]) -> Gtk.Widget:
-        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        lbl = Gtk.Label(label="Convert files")
-        lbl.get_style_context().add_class("pq-tool-head")
-        lbl.set_xalign(0.0)
-        close_btn = Gtk.Button()
-        close_btn.set_relief(Gtk.ReliefStyle.NONE)
-        close_btn.set_focus_on_click(False)
-        close_btn.get_style_context().add_class("pq-tool-corner")
-        close_btn.set_tooltip_text("Clear")
-        close_icon = Gtk.Image.new_from_icon_name("window-close-symbolic", Gtk.IconSize.MENU)
-        close_icon.set_pixel_size(12)
-        close_btn.set_image(close_icon)
-        close_btn.connect("clicked", on_clear)
-        row.pack_start(lbl, True, True, 0)
-        row.pack_end(close_btn, False, False, 0)
-        return row
-
-    def _make_icon_btn(
-        self,
-        icon_name: str,
-        label: str,
-        callback: Callable[[Gtk.Button], None],
-    ) -> Gtk.Button:
-        btn = Gtk.Button()
-        btn.set_relief(Gtk.ReliefStyle.NONE)
-        btn.set_focus_on_click(False)
-        btn.get_style_context().add_class("pq-tool-btn")
-        inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        inner.set_halign(Gtk.Align.CENTER)
-        img = Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.MENU)
-        img.set_pixel_size(13)
-        inner.pack_start(img, False, False, 0)
-        inner.pack_start(Gtk.Label(label=label), False, False, 0)
-        btn.add(inner)
-        btn.connect("clicked", callback)
-        return btn
-
-    # --- Panel lifecycle ---
-
-    def on_open(self) -> None:
-        super().on_open()
-        self._theme_sig = None
-        self._apply_css()
-        self._refresh_shots_async()
-        self._refresh_converter_ui()
-        if self._widget is not None:
-            self._shot_key_lbl.set_text(self._shot_hotkey_text())
-
-    def on_close(self) -> None:
-        super().on_close()
-        self._trouble = None
-
-    def on_rest(self) -> None:
-        if not self._is_open:
-            self._shots.clear()
-
-    def on_event(self, event_name: str, payload: Any = None) -> None:
-        if event_name == "config_changed":
-            self._theme_sig = None
-            self._apply_css()
-            if self._widget is not None:
-                self._shot_key_lbl.set_text(self._shot_hotkey_text())
-        elif event_name == "tool_files" and isinstance(payload, list):
-            self._take_files([str(p) for p in payload])
-        elif event_name == "take_screenshot":
-            whole = bool(payload) if isinstance(payload, bool) else False
-            self.schedule_screenshot(whole=whole)
-
-    def holds_open(self) -> bool:
-        return self._choosing or self._picker_win is not None
-
-    def shutdown(self) -> None:
-        self._stopped = True
-        if self._shot_timer is not None:
-            GLib.source_remove(self._shot_timer)
-            self._shot_timer = None
-        if self._picker_win is not None:
-            self._picker_win.cancel()
-            self._picker_win = None
-        if self._work.stop_event is not None:
-            self._work.stop_event.set()
-        if self._css_attached:
-            screen = Gdk.Screen.get_default()
-            if screen is not None:
-                Gtk.StyleContext.remove_provider_for_screen(screen, self._css_provider)
-            self._css_attached = False
-        super().shutdown()
-
-    # --- Screenshots ---
-
-    def schedule_screenshot(self, *, whole: bool) -> None:
-        if self._picker_win is not None:
-            self._picker_win.cancel()
-            self._picker_win = None
-            return
-        if hasattr(self.app, "collapse"):
-            self.app.collapse()
-        if self._shot_timer is not None:
-            GLib.source_remove(self._shot_timer)
-        self._shot_timer = GLib.timeout_add(
-            SHOT_WAIT_MS,
-            lambda w=whole: self._perform_screenshot(w),
-        )
-
-    def _perform_screenshot(self, whole: bool) -> bool:
-        self._shot_timer = None
-        if self._stopped:
-            return False
-
-        if whole:
-            pixbuf = _grab_current_monitor_pixbuf()
-            if pixbuf is None:
-                self._push_note(
-                    "No screenshot",
-                    "The desktop didn't allow capture just now",
-                    "dialog-warning-symbolic",
-                )
-                return False
-            self._finalize_screenshot(pixbuf)
-            return False
-
-        snapshot = _grab_root_pixbuf()
-        if snapshot is None:
-            self._push_note(
-                "No screenshot",
-                "The desktop didn't allow capture just now",
-                "dialog-warning-symbolic",
-            )
-            return False
-
-        def _on_picked(cropped: Optional[GdkPixbuf.Pixbuf]) -> None:
-            self._picker_win = None
-            if cropped is not None:
-                self._finalize_screenshot(cropped)
-
-        self._picker_win = _AreaPickerWindow(
-            snapshot=snapshot,
-            accent=self._theme().accent,
-            on_done=_on_picked,
-        )
-        return False
-
-    def _finalize_screenshot(self, pixbuf: GdkPixbuf.Pixbuf) -> None:
-        copy_flag = self._shot_copy_enabled()
-        try:
-            _save_screenshot_pixbuf(pixbuf, copy_to_clip=copy_flag)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("saving screenshot failed: %s", exc)
-            self._push_note(
-                "No screenshot",
-                "It couldn't be saved",
-                "dialog-warning-symbolic",
-            )
-            return
-        detail = (
-            "Copied, and kept in the Tools tab"
-            if copy_flag
-            else "Kept in the Tools tab"
-        )
-        self._push_note("Screenshot taken", detail, "camera-photo-symbolic")
-        self._refresh_shots_async()
-
-    def _refresh_shots_async(self) -> None:
-        if self._stopped:
-            return
-        self._shots_seq += 1
-        seq = self._shots_seq
-
-        def _done(result: Any, err: Optional[Exception]) -> None:
-            if self._stopped or err is not None or seq != self._shots_seq:
-                return
-            decoded: list[tuple[Path, GdkPixbuf.Pixbuf]] = []
-            for path, raw_bytes in result:
-                thumb = _decode_thumb(raw_bytes, THUMB_MAX_PX)
-                if thumb is not None:
-                    decoded.append((path, thumb))
-            self._shots = decoded
-            self._refresh_shots_ui()
-
-        run_background(_list_recent_screenshots, _done)
-
-    def _refresh_shots_ui(self) -> None:
-        if self._widget is None:
-            return
-        self._shot_key_lbl.set_text(self._shot_hotkey_text())
-        for child in self._shots_row.get_children():
-            self._shots_row.remove(child)
-
-        if not self._shots:
-            self._shots_stack.set_visible_child_name("empty")
-            return
-
-        for path, thumb in self._shots:
-            btn = Gtk.Button()
-            btn.set_relief(Gtk.ReliefStyle.NONE)
-            btn.set_focus_on_click(False)
-            btn.get_style_context().add_class("pq-tool-shot")
-            btn.set_tooltip_text(path.name)
-            area = Gtk.DrawingArea()
-            area.set_hexpand(True)
-            area.set_vexpand(True)
-            area.connect("draw", self._draw_shot_thumb, thumb)
-            btn.add(area)
-            btn.connect("clicked", self._on_open_shot, path)
-            self._shots_row.pack_start(btn, True, True, 0)
-
-        self._shots_row.show_all()
-        self._shots_stack.set_visible_child_name("list")
-
-    def _draw_shot_thumb(
-        self,
-        widget: Gtk.DrawingArea,
-        cr: cairo.Context,
-        pixbuf: GdkPixbuf.Pixbuf,
-    ) -> bool:
-        aw = float(widget.get_allocated_width())
-        ah = float(widget.get_allocated_height())
-        pw = float(pixbuf.get_width())
-        ph = float(pixbuf.get_height())
-        if aw <= 1.0 or ah <= 1.0 or pw <= 0.0 or ph <= 0.0:
-            return False
-
-        # Fit the whole screenshot centered without cropping.
-        scale = min(aw / pw, ah / ph)
-        dw = pw * scale
-        dh = ph * scale
-        ox = (aw - dw) / 2.0
-        oy = (ah - dh) / 2.0
-
-        cr.save()
-        _rounded_rect(cr, ox, oy, dw, dh, 5.0)
-        cr.clip()
-        cr.translate(ox, oy)
-        cr.scale(scale, scale)
-        Gdk.cairo_set_source_pixbuf(cr, pixbuf, 0.0, 0.0)
-        cr.paint()
-        cr.restore()
-        return False
-
-    # --- File converter ---
-
-    def _take_files(self, files: list[str]) -> None:
-        if self._work.state is _WorkState.RUNNING:
-            self._trouble = "Wait for this one first"
-            self._refresh_converter_ui()
-            return
-        grouped = together(files)
-        if grouped is None:
-            self._trouble = "That kind of file can't be converted"
-            self._refresh_converter_ui()
-            return
-        kind, valid = grouped
-        self._work = _ConverterWork(state=_WorkState.READY, kind=kind, files=valid)
-        self._trouble = None
-        self._refresh_converter_ui()
-
-    def _start_conversion(self, target: To) -> None:
-        if self._work.state is not _WorkState.READY or self._work.kind is None:
-            return
-        kind = self._work.kind
-        files = list(self._work.files)
-        self._job_counter += 1
-        job_id = self._job_counter
-        stop_event = threading.Event()
-        self._work = _ConverterWork(
-            state=_WorkState.RUNNING,
-            kind=kind,
-            files=files,
-            job_id=job_id,
-            target=target,
-            part=0.0,
-            stop_event=stop_event,
-        )
-        self._trouble = None
-        self._refresh_converter_ui()
-
-        def _report_progress(frac: float) -> None:
-            if not self._stopped:
-                GLib.idle_add(self._on_job_progress, job_id, max(0.0, min(1.0, frac)))
-
-        def _worker() -> None:
-            made: list[str] = []
-            failed: list[str] = []
-            stopped = False
-            last_why = "Could not convert this file"
-            paths = [Path(p) for p in files]
-
-            if kind is Kind.PICTURE and target is To.PDF and len(paths) > 1:
-                try:
-                    dest = _unique_out_path(paths[0], "pdf")
-                    out_file = _convert_pictures_to_pdf(paths, dest)
-                    made.append(str(out_file))
-                except Exception as exc:  # noqa: BLE001
-                    failed.extend(files)
-                    last_why = str(exc) or last_why
-                _report_progress(1.0)
-            else:
-                total = max(1, len(paths))
-                for idx, src in enumerate(paths):
-                    if stop_event.is_set():
-                        stopped = True
-                        failed.extend(str(p) for p in paths[idx:])
-                        break
-                    base = idx / float(total)
-                    span = 1.0 / float(total)
-                    try:
-                        if kind is Kind.PICTURE:
-                            out_path = _convert_picture_single(src, target)
-                            made.append(str(out_path))
-                        elif kind in (Kind.SOUND, Kind.VIDEO):
-                            out_path = _convert_media_ffmpeg(
-                                src,
-                                target,
-                                stop_event,
-                                lambda f, b=base, s=span: _report_progress(b + f * s),
-                            )
-                            made.append(str(out_path))
-                        elif kind is Kind.PDF and target is To.PNG:
-                            outputs = _convert_pdf_to_png(src)
-                            made.extend(str(p) for p in outputs)
-                        else:
-                            out_path = _convert_document_libreoffice(src, kind, target)
-                            made.append(str(out_path))
-                    except InterruptedError:
-                        stopped = True
-                        failed.extend(str(p) for p in paths[idx:])
-                        break
-                    except Exception as exc:  # noqa: BLE001
-                        logger.debug("conversion failed for %s: %s", src, exc)
-                        failed.append(str(src))
-                        last_why = str(exc) or last_why
-                    _report_progress((idx + 1) / float(total))
-
-            outcome = Outcome(made=made, failed=failed, stopped=stopped, why=last_why)
-            if not self._stopped:
-                GLib.idle_add(self._on_job_done, job_id, outcome)
-
-        thread = threading.Thread(target=_worker, name="pillqube-convert", daemon=True)
-        thread.start()
-
-    def _on_job_progress(self, job_id: int, part: float) -> bool:
-        if self._work.state is _WorkState.RUNNING and self._work.job_id == job_id:
-            self._work.part = part
-            if self._widget is not None and self._work.target is not None:
-                self._run_status_lbl.set_text(
-                    f"To {self._work.target.label}  ·  {int(part * 100)}%"
-                )
-                self._run_bar.set_fraction(part)
-        return False
-
-    def _on_job_done(self, job_id: int, outcome: Outcome) -> bool:
-        if self._work.state is not _WorkState.RUNNING or self._work.job_id != job_id:
-            return False
-        kind = self._work.kind
-        files = list(self._work.files)
-        self._trouble = None
-
-        if outcome.made:
-            title = "Converted" if not outcome.failed else "Not all converted"
-            self._push_note(title, made_text(outcome.made), "object-select-symbolic")
-            self._work = _ConverterWork(state=_WorkState.DONE, outcome=outcome)
-        else:
-            self._work = _ConverterWork(state=_WorkState.READY, kind=kind, files=files)
-            if not outcome.stopped:
-                self._trouble = outcome.why
-                self._push_note("Not converted", outcome.why, "dialog-warning-symbolic")
-
-        self._refresh_converter_ui()
-        return False
-
-    def _refresh_converter_ui(self) -> None:
-        if self._widget is None:
-            return
-        state = self._work.state
-        if state is _WorkState.EMPTY:
-            self._empty_hint_lbl.set_text(
-                self._trouble or "Drop pictures, videos or documents here"
-            )
-            self._conv_stack.set_visible_child_name("empty")
-            return
-
-        if state is _WorkState.READY and self._work.kind is not None:
-            kind = self._work.kind
-            files = self._work.files
-            self._ready_name_lbl.set_text(called(kind, files))
-
-            offers = available_offers(kind, files)
-            missing_lo = kind.is_document and _find_libreoffice() is None
-            missing_ff = kind in (Kind.SOUND, Kind.VIDEO) and _find_ffmpeg() is None
-
-            if self._trouble:
-                hint = self._trouble
-            elif kind is Kind.PDF and missing_lo:
-                hint = "Into Word it needs LibreOffice (free)"
-            elif missing_lo:
-                hint = "Needs LibreOffice (free)"
-            elif missing_ff:
-                hint = "Needs ffmpeg (free)"
-            elif kind is Kind.PICTURE and len(files) > 1:
-                hint = "Make them… (one PDF for all)"
-            else:
-                hint = "Make it…"
-            self._ready_hint_lbl.set_text(hint)
-
-            for child in self._formats_box.get_children():
-                self._formats_box.remove(child)
-            for target in offers:
-                btn = Gtk.Button(label=target.label)
-                btn.set_relief(Gtk.ReliefStyle.NONE)
-                btn.set_focus_on_click(False)
-                btn.get_style_context().add_class("pq-tool-chip")
-                btn.connect("clicked", self._on_pick_format, target)
-                self._formats_box.add(btn)
-            if missing_lo:
-                lo_btn = Gtk.Button(label="Get LibreOffice")
-                lo_btn.set_relief(Gtk.ReliefStyle.NONE)
-                lo_btn.set_focus_on_click(False)
-                lo_btn.get_style_context().add_class("pq-tool-chip")
-                lo_btn.connect("clicked", self._on_get_libreoffice)
-                self._formats_box.add(lo_btn)
-            for child in self._formats_box.get_children():
-                child.set_can_focus(False)
-            self._formats_box.show_all()
-            self._conv_stack.set_visible_child_name("ready")
-            return
-
-        if state is _WorkState.RUNNING and self._work.kind is not None and self._work.target is not None:
-            self._run_name_lbl.set_text(called(self._work.kind, self._work.files))
-            self._run_status_lbl.set_text(
-                self._trouble or f"To {self._work.target.label}  ·  {int(self._work.part * 100)}%"
-            )
-            self._run_bar.set_fraction(self._work.part)
-            self._conv_stack.set_visible_child_name("running")
-            return
-
-        if state is _WorkState.DONE and self._work.outcome is not None:
-            outcome = self._work.outcome
-            self._done_name_lbl.set_text(made_text(outcome.made))
-            self._done_sub_lbl.set_text(self._trouble or rest_text(outcome))
-            self._conv_stack.set_visible_child_name("done")
-
-    # --- Widget callbacks ---
-
-    def _on_shot_area(self, _button: Gtk.Button) -> None:
-        self.schedule_screenshot(whole=False)
-
-    def _on_shot_screen(self, _button: Gtk.Button) -> None:
-        self.schedule_screenshot(whole=True)
-
-    def _on_open_shot(self, _button: Gtk.Button, path: Path) -> None:
-        if path.is_file():
-            _open_uri(path.as_uri())
-
-    def _on_open_shots_folder(self, _button: Gtk.Button) -> None:
-        target_dir = self._shots[0][0].parent if self._shots else SCREENSHOTS_DIR
-        try:
-            target_dir.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            logger.debug("screenshots folder error: %s", exc)
-        _open_uri(target_dir.as_uri())
-
-    def _on_choose_files(self, _button: Gtk.Button) -> None:
-        parent = self._widget.get_toplevel() if self._widget is not None else None
-        if not isinstance(parent, Gtk.Window):
-            parent = None
-
-        dialog = Gtk.FileChooserNative.new(
-            "Choose files to convert",
-            parent,
-            Gtk.FileChooserAction.OPEN,
-            "Open",
-            "Cancel",
-        )
-        dialog.set_select_multiple(True)
-        self._choosing = True
-        try:
-            response = dialog.run()
-            chosen = list(dialog.get_filenames() or []) if response == Gtk.ResponseType.ACCEPT else []
-        finally:
-            self._choosing = False
-            dialog.destroy()
-
-        if chosen:
-            self._take_files(chosen)
-
-    def _on_convert_drop(
-        self,
-        _widget: Gtk.Widget,
-        ctx: Gdk.DragContext,
-        _x: int,
-        _y: int,
-        selection: Gtk.SelectionData,
-        _info: int,
-        timestamp: int,
-    ) -> None:
-        uris = selection.get_uris() or []
-        paths = _uris_to_local_paths(list(uris))
-        Gtk.drag_finish(ctx, bool(paths), False, timestamp)
-        if paths:
-            self._take_files(paths)
-
-    def _on_pick_format(self, _button: Gtk.Button, target: To) -> None:
-        self._start_conversion(target)
-
-    def _on_cancel_job(self, _button: Gtk.Button) -> None:
-        if self._work.state is _WorkState.RUNNING and self._work.stop_event is not None:
-            self._work.stop_event.set()
-
-    def _on_show_made(self, _button: Gtk.Button) -> None:
-        if self._work.state is _WorkState.DONE and self._work.outcome and self._work.outcome.made:
-            first = self._work.outcome.made[0]
-            run_background(lambda f=first: _reveal_in_file_manager(f))
-
-    def _on_get_libreoffice(self, _button: Gtk.Button) -> None:
-        _open_uri(LIBREOFFICE_SITE)
-
-    def _on_clear_work(self, _button: Gtk.Button) -> None:
-        self._work = _ConverterWork()
-        self._trouble = None
-        self._refresh_converter_ui()
+        self._css
