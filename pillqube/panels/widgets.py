@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date
 from enum import Enum
 import json
@@ -11,7 +11,6 @@ import math
 import os
 from pathlib import Path
 import re
-import threading
 import time
 from typing import Any, Optional
 import urllib.error
@@ -48,8 +47,12 @@ from pillqube.panels.base import BasePanel, run_background
 logger = logging.getLogger(__name__)
 
 # Weather API constants (free, keyless Open-Meteo endpoints)
-_GEO_BASE = "https://geocoding-api.open-meteo.com/v1/search"
-_FORECAST_BASE = "https://api.open-meteo.com/v1/forecast"
+_GEO_HOST = "geocoding-api.open-meteo.com"
+_GEO_PATH = "/v1/search"
+_FORECAST_HOST = "api.open-meteo.com"
+_FORECAST_PATH = "/v1/forecast"
+_GEO_BASE = f"https://{_GEO_HOST}{_GEO_PATH}"
+_FORECAST_BASE = f"https://{_FORECAST_HOST}{_FORECAST_PATH}"
 _REQUEST_TIMEOUT_S = 8.0
 _FRESH_MS = 30 * 60_000
 _RETRY_MS = 20_000
@@ -104,7 +107,7 @@ _SKIP_FSTYPES: frozenset[str] = frozenset(
         "efivarfs",
     )
 )
-_SKIP_MOUNTS: frozenset[str] = frozenset(("/boot/efi", "/boot"))
+_SKIP_MOUNTS: frozenset[str] = frozenset(("/boot/efi", "/boot", "/recovery"))
 
 # Countries defaulting to Fahrenheit when [widgets] units = "auto"
 _FAHRENHEIT_COUNTRIES: frozenset[str] = frozenset(
@@ -112,10 +115,27 @@ _FAHRENHEIT_COUNTRIES: frozenset[str] = frozenset(
 )
 
 _BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def _now_ms() -> int:
+    """Return uptime milliseconds including time spent suspended (matches timer.rs)."""
+    if hasattr(time, "CLOCK_BOOTTIME"):
+        try:
+            return time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000
+        except OSError:
+            pass
     return time.monotonic_ns() // 1_000_000
+
+
+def _clear_children(container: Gtk.Container) -> None:
+    for child in container.get_children():
+        container.remove(child)
+        child.destroy()
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant: {token}")
 
 
 # --- Weather types & helpers ---
@@ -220,11 +240,50 @@ def _is_finite_num(value: Any) -> bool:
     )
 
 
+def _validate_open_meteo_url(url: str) -> Optional[str]:
+    if not url or any(ch.isspace() for ch in url) or "\x00" in url:
+        return None
+    parsed = urllib.parse.urlparse(url)
+    if (
+        parsed.scheme != "https"
+        or parsed.port not in (None, 443)
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        return None
+    host = parsed.hostname
+    if (host == _GEO_HOST and parsed.path == _GEO_PATH) or (
+        host == _FORECAST_HOST and parsed.path == _FORECAST_PATH
+    ):
+        return url
+    return None
+
+
+class _OpenMeteoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> Optional[urllib.request.Request]:
+        safe = _validate_open_meteo_url(newurl)
+        if safe is None:
+            raise urllib.error.URLError("Rejected unsafe weather redirect")
+        return super().redirect_request(req, fp, code, msg, headers, safe)
+
+
+_HTTP_OPENER = urllib.request.build_opener(_OpenMeteoRedirectHandler())
+
+
 def _http_get_json(url: str) -> Optional[Any]:
-    if not (url.startswith(_GEO_BASE) or url.startswith(_FORECAST_BASE)):
+    safe_url = _validate_open_meteo_url(url)
+    if safe_url is None:
         return None
     req = urllib.request.Request(
-        url,
+        safe_url,
         headers={
             "User-Agent": f"{APP_NAME}/{APP_VERSION}",
             "Accept": "application/json",
@@ -232,17 +291,17 @@ def _http_get_json(url: str) -> Optional[Any]:
         method="GET",
     )
     try:
-        with urllib.request.urlopen(req, timeout=_REQUEST_TIMEOUT_S) as resp:
+        with _HTTP_OPENER.open(req, timeout=_REQUEST_TIMEOUT_S) as resp:
             raw = resp.read(MAX_JSON_RESPONSE_BYTES + 1)
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         logger.debug("weather request failed: %s", exc)
         return None
 
-    if len(raw) > MAX_JSON_RESPONSE_BYTES:
+    if not raw or len(raw) > MAX_JSON_RESPONSE_BYTES:
         return None
     try:
-        return json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+        return json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
         return None
 
 
@@ -403,6 +462,8 @@ def _format_free_space(byte_count: int) -> str:
     safe = max(0, int(byte_count))
     if safe < _GIB:
         return f"{safe // _MIB} MB"
+    if safe < 10 * _GIB:
+        return f"{safe / float(_GIB):.1f} GB"
     if safe < _TIB:
         return f"{safe / float(_GIB):.0f} GB"
     return f"{safe / float(_TIB):.1f} TB"
@@ -440,9 +501,13 @@ def _read_local_drives() -> list[Drive]:
                 candidates.append((part.device, part.mountpoint))
         except Exception:  # noqa: BLE001
             candidates.clear()
-    else:
+
+    if not candidates:
         try:
-            for line in Path("/proc/mounts").read_text(encoding="utf-8", errors="replace").splitlines():
+            mounts_text = Path("/proc/mounts").read_text(
+                encoding="utf-8", errors="replace"
+            )
+            for line in mounts_text.splitlines():
                 cols = line.split()
                 if len(cols) < 3:
                     continue
@@ -457,7 +522,7 @@ def _read_local_drives() -> list[Drive]:
         except OSError:
             return []
 
-    # Deduplicate bind mounts per block device, preferring "/" or shortest path.
+    # Deduplicate bind mounts / Btrfs subvolumes per device, preferring "/" or shortest path.
     best_by_dev: dict[str, str] = {}
     for dev, mount in candidates:
         prev = best_by_dev.get(dev)
@@ -478,12 +543,13 @@ def _read_local_drives() -> list[Drive]:
             st = os.statvfs(mount)
         except OSError:
             continue
-        total = st.f_blocks * st.f_frsize
+        unit = st.f_frsize or st.f_bsize
+        total = st.f_blocks * unit
         if total <= 0:
             continue
-        free = st.f_bavail * st.f_frsize
-        used = max(0, total - st.f_bfree * st.f_frsize)
-        frac = max(0.0, min(1.0, used / float(total)))
+        free = min(st.f_bavail, st.f_blocks) * unit
+        used_blocks = max(0, st.f_blocks - min(st.f_bfree, st.f_blocks))
+        frac = max(0.0, min(1.0, (used_blocks * unit) / float(total)))
         drives.append(
             Drive(
                 name=_friendly_mount_name(mount),
@@ -541,10 +607,11 @@ class TimerState:
         return max(0.0, min(1.0, left / float(self.total_ms)))
 
     def start(self, minutes: int, now_ms: int) -> TimerState:
-        total = max(1, int(minutes)) * 60_000
+        mins = max(1, int(minutes))
+        total = mins * 60_000
         return TimerState(
             kind=TimerStateKind.RUNNING,
-            minutes=int(minutes),
+            minutes=mins,
             total_ms=total,
             end_ms=now_ms + total,
             paused_left_ms=0,
@@ -597,7 +664,69 @@ def format_left_ms(ms: int) -> str:
     return f"{minutes}:{seconds:02d}"
 
 
-# --- Comment-preserving TOML updater for [widgets] ---
+# --- Quote-aware comment-preserving TOML updater for [widgets] ---
+
+
+def _scan_multiline_state(line: str, current: Optional[str]) -> Optional[str]:
+    i = 0
+    n = len(line)
+    quote: Optional[str] = None
+    while i < n:
+        if current is not None:
+            if current == '"""' and line[i] == "\\":
+                i += 2
+                continue
+            if line.startswith(current, i):
+                current = None
+                i += 3
+                continue
+            i += 1
+            continue
+        ch = line[i]
+        if quote is not None:
+            if quote == '"' and ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch == "#":
+            break
+        if line.startswith('"""', i):
+            current = '"""'
+            i += 3
+            continue
+        if line.startswith("'''", i):
+            current = "'''"
+            i += 3
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+        i += 1
+    return current
+
+
+def _split_comment(text: str) -> tuple[str, str]:
+    quote: Optional[str] = None
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote is not None:
+            if quote == '"' and ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+        elif ch == "#":
+            return (text[:i], text[i:])
+        i += 1
+    return (text, "")
 
 
 def _format_toml_key(key: str) -> str:
@@ -610,6 +739,8 @@ def _format_toml_scalar(value: Any) -> str:
     if isinstance(value, int):
         return str(value)
     if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"cannot serialize non-finite float: {value!r}")
         return repr(value)
     if isinstance(value, str):
         return json.dumps(value, ensure_ascii=False)
@@ -654,6 +785,7 @@ def _dump_toml(table: dict[str, Any]) -> str:
 
 def _save_widgets_key(key: str, value: str) -> bool:
     """Save ``[widgets] <key> = "<value>"`` to ``config.toml`` safely."""
+    clean_val = _CTRL_CHARS_RE.sub("", value).strip()
     try:
         text = CONFIG_FILE.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -665,14 +797,15 @@ def _save_widgets_key(key: str, value: str) -> bool:
     has_bom = text.startswith("\ufeff")
     body = text[1:] if has_bom else text
     newline = "\r\n" if "\r\n" in body else "\n"
-    quoted = json.dumps(value, ensure_ascii=False)
+    quoted = json.dumps(clean_val, ensure_ascii=False)
     lines = body.splitlines(keepends=True)
 
     header_re = re.compile(r"^\s*\[([^\[\]]+)\]\s*(?:#.*)?$")
     array_header_re = re.compile(r"^\s*\[\[([^\[\]]+)\]\]\s*(?:#.*)?$")
-    key_re = re.compile(rf"^(\s*{re.escape(key)}\s*=\s*)([^#\r\n]*)(#.*)?$")
+    key_re = re.compile(rf"^(\s*{re.escape(key)}\s*=\s*)(.+)$")
 
     out: list[str] = []
+    in_multiline: Optional[str] = None
     current_section = ""
     found_section = False
     replaced = False
@@ -684,6 +817,11 @@ def _save_widgets_key(key: str, value: str) -> bool:
             else ("\n" if raw_line.endswith("\n") else "")
         )
         line = raw_line[: len(raw_line) - len(ending)]
+
+        if in_multiline is not None:
+            in_multiline = _scan_multiline_state(line, in_multiline)
+            out.append(raw_line)
+            continue
 
         hdr = header_re.match(line)
         arr_hdr = array_header_re.match(line)
@@ -700,11 +838,13 @@ def _save_widgets_key(key: str, value: str) -> bool:
         if current_section == "widgets" and not replaced:
             km = key_re.match(line)
             if km:
-                comment = f" {km.group(3)}" if km.group(3) else ""
-                out.append(f"{km.group(1)}{quoted}{comment}{ending}")
+                _val, comment = _split_comment(km.group(2))
+                suffix = f" {comment}" if comment else ""
+                out.append(f"{km.group(1)}{quoted}{suffix}{ending}")
                 replaced = True
                 continue
 
+        in_multiline = _scan_multiline_state(line, in_multiline)
         out.append(raw_line)
 
     if current_section == "widgets" and not replaced:
@@ -722,11 +862,16 @@ def _save_widgets_key(key: str, value: str) -> bool:
     candidate = ("\ufeff" if has_bom else "") + "".join(out)
     try:
         parsed_new = config_mod.parse(candidate)
-        actual = parsed_new.widgets.place if key == "place" else parsed_new.widgets.units.value
-        if actual != value:
+        if key == "place":
+            actual = parsed_new.widgets.place
+        elif key == "units":
+            actual = parsed_new.widgets.units.value
+        else:
+            actual = str(getattr(parsed_new.widgets, key))
+        if actual != clean_val:
             raise config_mod.ConfigError("mismatch after in-place edit")
         updated = candidate
-    except config_mod.ConfigError:
+    except (config_mod.ConfigError, AttributeError):
         if config_mod.tomllib is None:
             return False
         try:
@@ -737,11 +882,11 @@ def _save_widgets_key(key: str, value: str) -> bool:
         if not isinstance(sec, dict):
             raw_tbl["widgets"] = {}
             sec = raw_tbl["widgets"]
-        sec[key] = value
-        updated = _dump_toml(raw_tbl)
+        sec[key] = clean_val
         try:
+            updated = _dump_toml(raw_tbl)
             config_mod.parse(updated)
-        except config_mod.ConfigError:
+        except (ValueError, config_mod.ConfigError):
             return False
 
     try:
@@ -780,7 +925,6 @@ class _SkyIcon(Gtk.DrawingArea):
         if side <= 4.0:
             return False
 
-        # Draw on a normalized 64x64 canvas centered inside allocation
         scale = side / 64.0
         ox = (aw - side) / 2.0
         oy = (ah - side) / 2.0
@@ -867,7 +1011,6 @@ class _SkyIcon(Gtk.DrawingArea):
 
     @staticmethod
     def _draw_moon(cr: cairo.Context, cx: float, cy: float, r: float) -> None:
-        # Use an offscreen group so punching the crescent never cuts the widget behind it.
         cr.push_group()
         cr.set_source_rgba(0.95, 0.91, 0.68, 1.0)
         cr.arc(cx, cy, r, 0.0, math.tau)
@@ -956,7 +1099,7 @@ class _TimerRing(Gtk.DrawingArea):
             cr.arc(cx, cy, radius, start_ang, end_ang)
             cr.stroke()
 
-        # Centered countdown or "Time's up" label
+        # Centered countdown or "Time's up" label (auto-fit inside ring)
         scale_k = ring / _RING_MAX_PX
         if self._done:
             font_sz = 13.0 * max(0.80, scale_k)
@@ -966,8 +1109,14 @@ class _TimerRing(Gtk.DrawingArea):
             font_sz = base * max(0.72, scale_k)
             cr.select_font_face("Monospace", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
 
+        inner_d = max(20.0, ring - 2.0 * _RING_STROKE_PX - 12.0)
         cr.set_font_size(font_sz)
         ext = cr.text_extents(self._label)
+        if ext.x_advance > inner_d:
+            font_sz = max(8.5, font_sz * (inner_d / ext.x_advance))
+            cr.set_font_size(font_sz)
+            ext = cr.text_extents(self._label)
+
         cr.set_source_rgba(
             text_col.r / 255.0,
             text_col.g / 255.0,
@@ -983,7 +1132,7 @@ class _TimerRing(Gtk.DrawingArea):
 
 
 class WidgetsPanel(BasePanel):
-    """GTK 3 Widgets tab combining Weather, Drives, and a persistent Timer."""
+    """GTK 3 Widgets tab combining Weather, Drives, and a boot-time Timer."""
 
     panel_id = PanelId.WIDGETS
 
@@ -992,12 +1141,14 @@ class WidgetsPanel(BasePanel):
         self._place = ""
         self._units = TempUnit.AUTO
         self._editing = False
+        self._entry_focused = False
         self._finding = False
         self._waiting_weather = False
         self._choices: list[GeoPlace] = []
         self._resolved_cache: dict[str, GeoPlace] = {}
         self._report: Optional[Report] = None
         self._trouble: Optional[Trouble] = None
+        self._search_trouble: Optional[Trouble] = None
         self._asked_ms: Optional[int] = None
         self._find_seq = 0
         self._weather_seq = 0
@@ -1008,6 +1159,7 @@ class WidgetsPanel(BasePanel):
         self._timer = TimerState()
         self._end_timer_id: Optional[int] = None
         self._tick_timer_id: Optional[int] = None
+        self._finish_idle_id: Optional[int] = None
         self._stopped = False
 
         self._theme_sig: Optional[tuple[Rgba, Rgba, Rgba, Rgba]] = None
@@ -1032,7 +1184,9 @@ class WidgetsPanel(BasePanel):
             if reset_on_change:
                 self._report = None
                 self._trouble = None
+                self._search_trouble = None
                 self._asked_ms = None
+                self._waiting_weather = False
                 self._weather_seq += 1
 
     # --- CSS ---
@@ -1321,6 +1475,7 @@ class WidgetsPanel(BasePanel):
         self._place_entry.get_style_context().add_class("pq-wg-entry")
         self._place_entry.connect("activate", self._on_place_activate)
         self._place_entry.connect("focus-in-event", self._on_place_focus_in)
+        self._place_entry.connect("focus-out-event", self._on_place_focus_out)
         self._place_entry.connect("key-press-event", self._on_place_key_press)
         self._place_entry.show()
         self._place_entry_wrap.pack_start(self._place_entry, True, True, 0)
@@ -1332,17 +1487,30 @@ class WidgetsPanel(BasePanel):
         ask_box.pack_start(self._place_entry_wrap, False, False, 2)
         self._weather_stack.add_named(ask_box, "ask")
 
-        # Page 3: Place disambiguation ("Which one?")
+        # Page 3: Place disambiguation ("Which one?") with cancel button
         places_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        places_head_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         places_head = Gtk.Label(label="Which one?")
         places_head.get_style_context().add_class("pq-wg-head")
         places_head.set_xalign(0.0)
+        places_cancel = Gtk.Button()
+        places_cancel.set_relief(Gtk.ReliefStyle.NONE)
+        places_cancel.set_focus_on_click(False)
+        places_cancel.get_style_context().add_class("pq-wg-icon-btn")
+        places_cancel.set_tooltip_text("Cancel")
+        cancel_icon = Gtk.Image.new_from_icon_name("window-close-symbolic", Gtk.IconSize.MENU)
+        cancel_icon.set_pixel_size(12)
+        places_cancel.set_image(cancel_icon)
+        places_cancel.connect("clicked", self._on_cancel_places)
+        places_head_row.pack_start(places_head, True, True, 0)
+        places_head_row.pack_end(places_cancel, False, False, 0)
+
         self._choices_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         choices_scroll = Gtk.ScrolledWindow()
         choices_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         choices_scroll.set_overlay_scrolling(True)
         choices_scroll.add(self._choices_list)
-        places_box.pack_start(places_head, False, False, 0)
+        places_box.pack_start(places_head_row, False, False, 0)
         places_box.pack_start(choices_scroll, True, True, 0)
         self._weather_stack.add_named(places_box, "places")
 
@@ -1452,6 +1620,12 @@ class WidgetsPanel(BasePanel):
         self._apply_css()
         self._maybe_fetch_weather()
         self._refresh_drives_async()
+        # Catch up immediately if the system slept while the timer was running.
+        if self._timer.kind is TimerStateKind.RUNNING:
+            if (self._timer.left_ms(_now_ms()) or 0) <= 50:
+                self._on_end_timer(self._timer.run_id)
+            else:
+                self._arm_end_timer()
         self._refresh_weather_ui()
         self._refresh_timer_ui()
         self._ensure_tick_timer()
@@ -1471,7 +1645,7 @@ class WidgetsPanel(BasePanel):
                 self._refresh_weather_ui()
 
     def holds_open(self) -> bool:
-        return self._editing or (
+        return self._entry_focused or (
             self._widget is not None and self._place_entry.has_focus()
         )
 
@@ -1479,12 +1653,21 @@ class WidgetsPanel(BasePanel):
         if self._timer.kind is not TimerStateKind.RUNNING:
             return None
         left = self._timer.left_ms(_now_ms())
-        return format_left_ms(left) if left is not None else None
+        if left is None:
+            return None
+        if left <= 0:
+            self._schedule_finish_check(self._timer.run_id)
+            return None
+        return format_left_ms(left)
 
     def shutdown(self) -> None:
         self._stopped = True
+        self._weather_seq += 1
+        self._find_seq += 1
+        self._drives_seq += 1
         self._stop_tick_timer()
         self._cancel_end_timer()
+        self._cancel_finish_idle()
         if self._css_attached:
             screen = Gdk.Screen.get_default()
             if screen is not None:
@@ -1524,7 +1707,7 @@ class WidgetsPanel(BasePanel):
         run_background(lambda q=query, g=known: _fetch_weather_by_query(q, g), _done)
 
     def _save_place(self, label: str, geo: Optional[GeoPlace] = None) -> None:
-        cleaned = label.strip()
+        cleaned = _CTRL_CHARS_RE.sub("", label).strip()
         if not cleaned:
             return
         if geo is not None:
@@ -1533,7 +1716,11 @@ class WidgetsPanel(BasePanel):
             self._place = cleaned
             self._report = None
             self._trouble = None
+            self._search_trouble = None
+            self._editing = False
             self._asked_ms = None
+            self._waiting_weather = False
+            self._weather_seq += 1
             self._choices.clear()
             if hasattr(self.app, "reload_config"):
                 self.app.reload_config()
@@ -1542,7 +1729,10 @@ class WidgetsPanel(BasePanel):
 
     def _stop_editing(self) -> None:
         self._editing = False
+        self._entry_focused = False
         self._finding = False
+        self._find_seq += 1
+        self._search_trouble = None
         self._choices.clear()
         if self._widget is not None:
             toplevel = self._widget.get_toplevel()
@@ -1555,8 +1745,7 @@ class WidgetsPanel(BasePanel):
             return
 
         if self._choices:
-            for child in self._choices_list.get_children():
-                self._choices_list.remove(child)
+            _clear_children(self._choices_list)
             for idx, place in enumerate(self._choices):
                 btn = Gtk.Button()
                 btn.set_relief(Gtk.ReliefStyle.NONE)
@@ -1572,7 +1761,7 @@ class WidgetsPanel(BasePanel):
             self._weather_stack.set_visible_child_name("places")
             return
 
-        if self._report is not None and not self._editing:
+        if self._report is not None and not self._editing and not self._finding:
             rep = self._report
             fahr = use_fahrenheit(self._units, rep.country)
             self._place_lbl.set_text(rep.place)
@@ -1607,15 +1796,16 @@ class WidgetsPanel(BasePanel):
             self._weather_stack.set_visible_child_name("report")
             return
 
-        loading = (self._waiting_weather or self._finding) and not self._editing
+        active_trouble = self._search_trouble if self._editing else self._trouble
+        loading = self._finding or (self._waiting_weather and not self._editing)
         if loading:
             note = "Looking outside…"
+        elif active_trouble is Trouble.NO_SUCH_PLACE:
+            note = "No place by that name"
+        elif active_trouble is Trouble.OFFLINE:
+            note = "The weather service didn't answer"
         elif self._editing:
             note = "Press Enter to save"
-        elif self._trouble is Trouble.NO_SUCH_PLACE:
-            note = "No place by that name"
-        elif self._trouble is Trouble.OFFLINE:
-            note = "The weather service didn't answer"
         else:
             note = "Type your town to see it here"
 
@@ -1651,8 +1841,7 @@ class WidgetsPanel(BasePanel):
             return
         self._drives_sig = sig
 
-        for child in self._drives_box.get_children():
-            self._drives_box.remove(child)
+        _clear_children(self._drives_box)
 
         if not self._drives:
             self._drives_more_lbl.hide()
@@ -1710,6 +1899,21 @@ class WidgetsPanel(BasePanel):
 
     # --- Timer logic ---
 
+    def _cancel_finish_idle(self) -> None:
+        if self._finish_idle_id is not None:
+            GLib.source_remove(self._finish_idle_id)
+            self._finish_idle_id = None
+
+    def _schedule_finish_check(self, run_id: int) -> None:
+        if self._stopped or self._finish_idle_id is not None:
+            return
+
+        def _invoke() -> bool:
+            self._finish_idle_id = None
+            return self._on_end_timer(run_id)
+
+        self._finish_idle_id = GLib.idle_add(_invoke)
+
     def _cancel_end_timer(self) -> None:
         if self._end_timer_id is not None:
             GLib.source_remove(self._end_timer_id)
@@ -1742,6 +1946,7 @@ class WidgetsPanel(BasePanel):
             return False
         self._timer = finished
         self._stop_tick_timer()
+        self._cancel_finish_idle()
 
         push = getattr(self.app, "push_popup", None)
         if callable(push):
@@ -1782,6 +1987,9 @@ class WidgetsPanel(BasePanel):
         if self._stopped or not self._is_open or self._timer.kind is not TimerStateKind.RUNNING:
             self._tick_timer_id = None
             return False
+        if (self._timer.left_ms(_now_ms()) or 0) <= 50:
+            self._on_end_timer(self._timer.run_id)
+            return False
         self._refresh_timer_ui()
         return True
 
@@ -1820,6 +2028,7 @@ class WidgetsPanel(BasePanel):
     def _on_edit_place_clicked(self, _button: Gtk.Button) -> None:
         self._editing = True
         self._finding = False
+        self._search_trouble = None
         self._choices.clear()
         self._place_entry.set_text("")
         self._refresh_weather_ui()
@@ -1832,8 +2041,11 @@ class WidgetsPanel(BasePanel):
         GLib.idle_add(_focus)
 
     def _on_place_focus_in(self, _widget: Gtk.Widget, _event: Any) -> bool:
-        self._editing = True
-        self._refresh_weather_ui()
+        self._entry_focused = True
+        return False
+
+    def _on_place_focus_out(self, _widget: Gtk.Widget, _event: Any) -> bool:
+        self._entry_focused = False
         return False
 
     def _on_place_key_press(self, _widget: Gtk.Widget, event: Gdk.EventKey) -> bool:
@@ -1842,21 +2054,22 @@ class WidgetsPanel(BasePanel):
             return True
         return False
 
+    def _on_cancel_places(self, _button: Gtk.Button) -> None:
+        self._stop_editing()
+
     def _on_place_activate(self, entry: Gtk.Entry) -> None:
-        text = entry.get_text().strip()
+        text = _CTRL_CHARS_RE.sub("", entry.get_text()).strip()
         if not text:
             self._stop_editing()
             return
-        self._editing = False
+        self._entry_focused = False
         toplevel = entry.get_toplevel()
         if isinstance(toplevel, Gtk.Window) and entry.has_focus():
             toplevel.set_focus(None)
 
-        if "," in text:
-            self._save_place(text)
-            return
-
+        self._editing = True
         self._finding = True
+        self._search_trouble = None
         self._choices.clear()
         self._find_seq += 1
         seq = self._find_seq
@@ -1867,12 +2080,14 @@ class WidgetsPanel(BasePanel):
                 return
             self._finding = False
             if err is not None or not isinstance(result, tuple):
-                self._trouble = Trouble.OFFLINE
+                self._search_trouble = Trouble.OFFLINE
+                self._editing = True
                 self._refresh_weather_ui()
                 return
             matches, trouble = result
             if trouble is not None:
-                self._trouble = trouble
+                self._search_trouble = trouble
+                self._editing = True
                 self._refresh_weather_ui()
                 return
             if len(matches) > 1:
@@ -1881,7 +2096,8 @@ class WidgetsPanel(BasePanel):
             elif matches:
                 self._save_place(matches[0].label, matches[0])
             else:
-                self._trouble = Trouble.NO_SUCH_PLACE
+                self._search_trouble = Trouble.NO_SUCH_PLACE
+                self._editing = True
                 self._refresh_weather_ui()
 
         run_background(lambda q=text: _search_places(q), _done)
@@ -1892,7 +2108,9 @@ class WidgetsPanel(BasePanel):
             self._save_place(chosen.label, chosen)
 
     def _on_switch_unit(self, _button: Gtk.Button) -> None:
-        country = self._report.country if self._report is not None else ""
+        if self._report is None:
+            return
+        country = self._report.country
         target = (
             TempUnit.CELSIUS if use_fahrenheit(self._units, country) else TempUnit.FAHRENHEIT
         )
@@ -1903,6 +2121,8 @@ class WidgetsPanel(BasePanel):
             self._refresh_weather_ui()
 
     def _on_open_drive(self, _button: Gtk.Button, mount: str) -> None:
+        if not os.path.isdir(mount):
+            return
         try:
             Gio.AppInfo.launch_default_for_uri(Path(mount).as_uri(), None)
         except (GLib.Error, ValueError) as exc:
@@ -1912,12 +2132,14 @@ class WidgetsPanel(BasePanel):
             self.app.collapse()
 
     def _on_start_timer(self, _button: Gtk.Button, minutes: int) -> None:
+        self._cancel_finish_idle()
         self._timer = self._timer.start(minutes, _now_ms())
         self._arm_end_timer()
         self._ensure_tick_timer()
         self._refresh_timer_ui()
 
     def _on_pause_or_resume(self, _button: Gtk.Button) -> None:
+        self._cancel_finish_idle()
         self._timer = self._timer.pause_or_resume(_now_ms())
         if self._timer.kind is TimerStateKind.RUNNING:
             self._arm_end_timer()
@@ -1927,6 +2149,7 @@ class WidgetsPanel(BasePanel):
         self._refresh_timer_ui()
 
     def _on_stop_timer(self, _button: Gtk.Button) -> None:
+        self._cancel_finish_idle()
         self._timer = self._timer.stop()
         self._cancel_end_timer()
         self._stop_tick_timer()
