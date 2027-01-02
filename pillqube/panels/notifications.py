@@ -1,4 +1,4 @@
-"""Notifications panel: passive D-Bus listener, grouped cards, swipe-dismiss, and DND."""
+"""Notifications panel: passive D-Bus listener, grouped cards, swipe-dismiss, mute, and DND."""
 
 from __future__ import annotations
 
@@ -39,14 +39,17 @@ logger = logging.getLogger(__name__)
 MAX_ITEMS = 100
 MAX_ICON_CACHE = 32
 MAX_ICON_BYTES = 2 * 1024 * 1024  # 2 MiB local icon file safety cap
+MAX_PENDING_SERIALS = 128
 ICON_PX = 28
 BADGE_MOST = 9
 CLEAR_CONFIRM_MS = 3000
 DND_PENDING_MS = 2500
 DISMISS_TOMBSTONE_MS = 10_000
+AGE_REFRESH_S = 60
 SWIPE_START_PX = 10.0
 SWIPE_DISMISS_PX = 100.0
-COMPACT_DND_WIDTH_PX = 420
+COMPACT_DND_ENTER_PX = 420
+COMPACT_DND_EXIT_PX = 440
 
 DANGER = Rgba(0xFF, 0x45, 0x3A, 0xFF)
 
@@ -55,6 +58,7 @@ _MARKUP_TAG_RE = re.compile(
     r"</?(?:b|i|u|a|img|span|font|em|strong)(?:\s[^>]*)?>", re.IGNORECASE
 )
 _SAFE_CLASS_RE = re.compile(r"^[A-Za-z0-9._\-]+$")
+_UNIQUE_BUS_RE = re.compile(r"^:[0-9]+\.[0-9]+$")
 
 _DND_GSETTINGS_CANDIDATES: tuple[tuple[str, str, bool], ...] = (
     # (schema, key, inverted) -> inverted=True means False == DND active
@@ -69,6 +73,12 @@ def _now_unix_ms() -> int:
 
 def _tick_ms() -> int:
     return time.monotonic_ns() // 1_000_000
+
+
+def _clear_children(container: Gtk.Container) -> None:
+    for child in container.get_children():
+        container.remove(child)
+        child.destroy()
 
 
 def _relative_time(now_ms: int, at_ms: int) -> str:
@@ -137,6 +147,12 @@ def muted_with(existing: list[str], app_name: str) -> list[str]:
     return out
 
 
+def unmuted_without(existing: list[str], app_name: str) -> list[str]:
+    """Remove ``app_name`` (case-insensitive) from ``muted_apps``."""
+    needle = app_name.strip().lower()
+    return [entry for entry in existing if entry.strip().lower() != needle]
+
+
 def allow_popups(cfg_enabled: bool, suppressed: bool) -> bool:
     return cfg_enabled and not suppressed
 
@@ -200,7 +216,8 @@ class NotifStore:
         self._max_items = max(1, int(max_items))
         self.items: list[NotifItem] = []
 
-    def upsert(self, item: NotifItem, replaces_id: int = 0) -> None:
+    def upsert(self, item: NotifItem, replaces_id: int = 0) -> bool:
+        """Insert or replace a notification; return True if an existing card was replaced."""
         target_idx: Optional[int] = None
         for idx, existing in enumerate(self.items):
             if existing.id == item.id:
@@ -214,12 +231,28 @@ class NotifStore:
                 target_idx = idx
                 break
 
+        replaced = target_idx is not None
         if target_idx is not None:
             self.items.pop(target_idx)
 
         self.items.insert(0, item)
         if len(self.items) > self._max_items:
             self.items = self.items[: self._max_items]
+        return replaced
+
+    def get(self, item_id: int) -> Optional[NotifItem]:
+        for item in self.items:
+            if item.id == item_id:
+                return item
+        return None
+
+    def set_server_id(self, item_id: int, server_id: int) -> None:
+        if server_id <= 0:
+            return
+        for item in self.items:
+            if item.id == item_id:
+                item.server_id = server_id
+                return
 
     def remove(self, item_id: int) -> Optional[NotifItem]:
         for idx, item in enumerate(self.items):
@@ -235,10 +268,10 @@ class NotifStore:
                 return self.items.pop(idx)
         return None
 
-    def clear(self) -> list[int]:
-        ids = [item.id for item in self.items]
+    def clear(self) -> list[NotifItem]:
+        removed = list(self.items)
         self.items.clear()
-        return ids
+        return removed
 
     def grouped(self) -> list[tuple[str, list[NotifItem]]]:
         """Group items by app name, ordering newest groups and items first."""
@@ -253,7 +286,58 @@ class NotifStore:
         return list(groups.values())
 
 
-# --- TOML writer for [notifications] muted_apps ---
+# --- Quote-aware TOML writer for [notifications] muted_apps ---
+
+
+def _bracket_delta(raw_line: str) -> int:
+    """Count net ``[`` minus ``]`` outside TOML quoted strings and comments."""
+    quote: Optional[str] = None
+    delta = 0
+    i = 0
+    n = len(raw_line)
+    while i < n:
+        ch = raw_line[i]
+        if quote is not None:
+            if quote == '"' and ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch == "#":
+            break
+        if ch in ('"', "'"):
+            quote = ch
+        elif ch == "[":
+            delta += 1
+        elif ch == "]":
+            delta -= 1
+        i += 1
+    return delta
+
+
+def _split_comment(text: str) -> tuple[str, str]:
+    """Split trailing ``# comment`` outside TOML quoted strings."""
+    quote: Optional[str] = None
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote is not None:
+            if quote == '"' and ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+        elif ch == "#":
+            return (text[:i], text[i:])
+        i += 1
+    return (text, "")
 
 
 def _save_muted_apps_toml(muted_apps: list[str]) -> bool:
@@ -269,7 +353,9 @@ def _save_muted_apps_toml(muted_apps: list[str]) -> bool:
     has_bom = text.startswith("\ufeff")
     body = text[1:] if has_bom else text
     newline = "\r\n" if "\r\n" in body else "\n"
-    array_toml = "[" + ", ".join(json.dumps(item, ensure_ascii=False) for item in muted_apps) + "]"
+    array_toml = (
+        "[" + ", ".join(json.dumps(item, ensure_ascii=False) for item in muted_apps) + "]"
+    )
     lines = body.splitlines(keepends=True)
 
     header_re = re.compile(r"^\s*\[([^\[\]]+)\]\s*(?:#.*)?$")
@@ -284,8 +370,7 @@ def _save_muted_apps_toml(muted_apps: list[str]) -> bool:
 
     for raw_line in lines:
         if skip_brackets > 0:
-            code = raw_line.split("#", 1)[0]
-            skip_brackets += code.count("[") - code.count("]")
+            skip_brackets += _bracket_delta(raw_line)
             if skip_brackets < 0:
                 skip_brackets = 0
             continue
@@ -311,11 +396,14 @@ def _save_muted_apps_toml(muted_apps: list[str]) -> bool:
 
         if current_section == "notifications" and not replaced and key_re.match(line):
             _, rhs = line.split("=", 1)
-            code = rhs.split("#", 1)[0]
-            depth = code.count("[") - code.count("]")
+            code, comment = _split_comment(rhs)
+            depth = _bracket_delta(code)
             if depth > 0:
                 skip_brackets = depth
-            out.append(f"muted_apps = {array_toml}{ending}")
+                out.append(f"muted_apps = {array_toml}{ending}")
+            else:
+                suffix = f" {comment}" if comment else ""
+                out.append(f"muted_apps = {array_toml}{suffix}{ending}")
             replaced = True
             continue
 
@@ -497,9 +585,34 @@ def _try_focus_x11_window(needle: str) -> bool:
     return False
 
 
-def _close_server_notification(server_id: int) -> None:
-    """Best-effort CloseNotification over the normal session bus."""
-    if server_id <= 0:
+def _open_notification_app(app_name: str, desktop_id: str) -> None:
+    """Focus the running app window if found, otherwise launch its desktop entry."""
+    candidates: list[str] = []
+    if desktop_id:
+        stem = desktop_id[:-8] if desktop_id.lower().endswith(".desktop") else desktop_id
+        candidates.append(stem)
+        if "." in stem:
+            candidates.append(stem.rsplit(".", 1)[-1])
+    if app_name:
+        candidates.append(app_name)
+
+    for cand in candidates:
+        if _try_focus_x11_window(cand):
+            return
+
+    if desktop_id:
+        try:
+            info = Gio.DesktopAppInfo.new(desktop_id)
+            if info is not None:
+                info.launch([], None)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("could not launch %s: %s", desktop_id, exc)
+
+
+def _close_server_notifications(server_ids: list[int]) -> None:
+    """Best-effort CloseNotification calls over the normal session bus."""
+    valid = [int(sid) for sid in server_ids if sid > 0]
+    if not valid:
         return
     try:
         proxy = Gio.DBusProxy.new_for_bus_sync(
@@ -512,15 +625,19 @@ def _close_server_notification(server_id: int) -> None:
             "org.freedesktop.Notifications",
             None,
         )
-        proxy.call_sync(
-            "CloseNotification",
-            GLib.Variant("(u)", (int(server_id),)),
-            Gio.DBusCallFlags.NONE,
-            800,
-            None,
-        )
     except GLib.Error:
-        pass
+        return
+    for sid in valid:
+        try:
+            proxy.call_sync(
+                "CloseNotification",
+                GLib.Variant("(u)", (sid,)),
+                Gio.DBusCallFlags.NONE,
+                800,
+                None,
+            )
+        except GLib.Error:
+            continue
 
 
 def _local_icon_path(raw: str) -> Optional[Path]:
@@ -556,14 +673,20 @@ class _NotifMonitor:
     def __init__(
         self,
         on_notify: Any,
+        on_reply: Any,
         on_closed: Any,
         on_status: Any,
     ) -> None:
         self._on_notify = on_notify
+        self._on_reply = on_reply
         self._on_closed = on_closed
         self._on_status = on_status
         self._conn: Optional[Gio.DBusConnection] = None
         self._filter_id: int = 0
+        self._server_owner: str = ""
+        self._serial_lock = threading.Lock()
+        self._pending_serials: OrderedDict[int, int] = OrderedDict()
+        self._next_seq = 1
         self._stopped = False
         self._thread = threading.Thread(
             target=self._start,
@@ -572,8 +695,31 @@ class _NotifMonitor:
         )
         self._thread.start()
 
+    def _lookup_server_owner(self) -> str:
+        """Resolve the notification daemon's unique bus name for scoped return matching."""
+        try:
+            session = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            res = session.call_sync(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "GetNameOwner",
+                GLib.Variant("(s)", ("org.freedesktop.Notifications",)),
+                GLib.VariantType.new("(s)"),
+                Gio.DBusCallFlags.NONE,
+                1000,
+                None,
+            )
+            owner = res.get_child_value(0).get_string()
+            if _UNIQUE_BUS_RE.fullmatch(owner):
+                return owner
+        except Exception:  # noqa: BLE001
+            pass
+        return ""
+
     def _start(self) -> None:
         try:
+            self._server_owner = self._lookup_server_owner()
             address = Gio.dbus_address_get_for_bus_sync(Gio.BusType.SESSION, None)
             if not address:
                 raise RuntimeError("No session bus address")
@@ -590,6 +736,9 @@ class _NotifMonitor:
                 "type='method_call',interface='org.freedesktop.Notifications',member='Notify'",
                 "type='signal',interface='org.freedesktop.Notifications',member='NotificationClosed'",
             ]
+            if self._server_owner:
+                rules.append(f"type='method_return',sender='{self._server_owner}'")
+
             conn.call_sync(
                 "org.freedesktop.DBus",
                 "/org/freedesktop/DBus",
@@ -629,13 +778,28 @@ class _NotifMonitor:
 
         try:
             msg_type = message.get_message_type()
+            body_var = message.get_body()
+            if body_var is None:
+                return None
+
+            if (
+                msg_type == Gio.DBusMessageType.METHOD_RETURN
+                and self._server_owner
+                and message.get_sender() == self._server_owner
+                and body_var.get_type_string() == "(u)"
+            ):
+                reply_serial = int(message.get_reply_serial())
+                with self._serial_lock:
+                    seq = self._pending_serials.pop(reply_serial, None)
+                if seq is not None:
+                    server_id = int(body_var.get_child_value(0).get_uint32())
+                    if server_id > 0:
+                        GLib.idle_add(self._on_reply, (seq, server_id))
+                return None
+
             iface = message.get_interface()
             member = message.get_member()
             if iface != "org.freedesktop.Notifications":
-                return None
-
-            body_var = message.get_body()
-            if body_var is None:
                 return None
 
             if msg_type == Gio.DBusMessageType.METHOD_CALL and member == "Notify":
@@ -648,7 +812,6 @@ class _NotifMonitor:
                 body = body_var.get_child_value(4).get_string()
                 hints_var = body_var.get_child_value(6)
 
-                # Ignore Pillqube's own notifications and transient OSD slider updates.
                 if app_name.strip().lower() == APP_NAME.lower():
                     return None
                 is_sync = (
@@ -667,11 +830,22 @@ class _NotifMonitor:
                 d_var = hints_var.lookup_value("desktop-entry", GLib.VariantType.new("s"))
                 desktop_entry = d_var.get_string().strip() if d_var is not None else ""
 
+                serial = int(message.get_serial())
+                with self._serial_lock:
+                    seq = self._next_seq
+                    self._next_seq += 1
+                    if self._server_owner and serial > 0:
+                        self._pending_serials[serial] = seq
+                        while len(self._pending_serials) > MAX_PENDING_SERIALS:
+                            self._pending_serials.popitem(last=False)
+
+                clean_summary = " ".join(_strip_markup(summary).split())
                 payload = (
+                    seq,
                     app_name.strip(),
                     replaces_id,
                     app_icon.strip(),
-                    _strip_markup(summary),
+                    clean_summary,
                     _strip_markup(body),
                     desktop_entry,
                     _now_unix_ms(),
@@ -719,10 +893,12 @@ class NotifPanel(BasePanel):
         self._store = NotifStore(MAX_ITEMS)
         self._dismissed = DismissTracker()
         self._next_id = 1
+        self._seq_to_id: OrderedDict[int, int] = OrderedDict()
         self._access = Access.WAITING
         self._unread = 0
         self._clear_armed_ms: Optional[int] = None
         self._clear_timer: Optional[int] = None
+        self._age_timer: Optional[int] = None
         self._stopped = False
 
         # DND state (OS-backed when available, local fallback otherwise)
@@ -731,9 +907,10 @@ class NotifPanel(BasePanel):
         self._dnd = False
         self._dnd_pending: Optional[tuple[bool, int]] = None
 
-        # Config mirror
+        # Config mirror & serialized muted_apps writes
         self._enabled = True
         self._muted_apps: list[str] = []
+        self._muted_save_lock = threading.Lock()
         self._without_banners = False
         self._popups_enabled = True
         self._sync_cfg()
@@ -745,6 +922,7 @@ class NotifPanel(BasePanel):
 
         # Swipe gesture tracking
         self._swipe_item_id: Optional[int] = None
+        self._swipe_card: Optional[Gtk.Widget] = None
         self._swipe_start_x = 0.0
         self._swipe_start_y = 0.0
         self._swipe_active = False
@@ -759,6 +937,7 @@ class NotifPanel(BasePanel):
 
         self._monitor = _NotifMonitor(
             on_notify=self._on_dbus_notify,
+            on_reply=self._on_dbus_reply,
             on_closed=self._on_dbus_closed,
             on_status=self._on_monitor_status,
         )
@@ -776,6 +955,11 @@ class NotifPanel(BasePanel):
     def _theme(self) -> config_mod.Theme:
         cfg = getattr(self.app, "config", None)
         return cfg.active_theme() if cfg is not None else config_mod.Theme()
+
+    def _emit_updated(self) -> None:
+        emit = getattr(self.app, "emit_event", None)
+        if callable(emit):
+            emit("notifications_updated", None)
 
     # --- DND background sync ---
 
@@ -822,10 +1006,22 @@ class NotifPanel(BasePanel):
             self._refresh_ui()
         return False
 
-    def _on_dbus_notify(self, payload: tuple[str, int, str, str, str, str, int]) -> bool:
+    def _on_dbus_reply(self, payload: tuple[int, int]) -> bool:
+        if self._stopped:
+            return False
+        seq, server_id = payload
+        item_id = self._seq_to_id.pop(seq, None)
+        if item_id is not None and server_id > 0:
+            self._store.set_server_id(item_id, server_id)
+        return False
+
+    def _on_dbus_notify(
+        self,
+        payload: tuple[int, str, int, str, str, str, str, int],
+    ) -> bool:
         if self._stopped or not self._enabled:
             return False
-        app_raw, replaces_id, app_icon, summary, body, desktop_entry, at_ms = payload
+        seq, app_raw, replaces_id, app_icon, summary, body, desktop_entry, at_ms = payload
         self._access = Access.ALLOWED
 
         if not app_raw and desktop_entry:
@@ -848,10 +1044,15 @@ class NotifPanel(BasePanel):
             server_id=replaces_id if replaces_id > 0 else 0,
         )
 
-        self._store.upsert(item, replaces_id=replaces_id)
+        replaced = self._store.upsert(item, replaces_id=replaces_id)
+        self._seq_to_id[seq] = item_id
+        while len(self._seq_to_id) > MAX_PENDING_SERIALS:
+            self._seq_to_id.popitem(last=False)
+
         muted = is_muted(item.app, self._muted_apps)
         if not muted:
-            self._unread = unread_after(self._unread, 1, self._is_open)
+            if not replaced:
+                self._unread = unread_after(self._unread, 1, self._is_open)
             suppressed = self._dnd or self._without_banners
             if allow_popups(self._popups_enabled, suppressed):
                 push = getattr(self.app, "push_popup", None)
@@ -870,10 +1071,7 @@ class NotifPanel(BasePanel):
             self._list_sig = None
             self._refresh_ui()
         else:
-            # Let the closed pill refresh its unread badge without redrawing hidden widgets.
-            emit = getattr(self.app, "emit_event", None)
-            if callable(emit):
-                emit("notifications_updated", None)
+            self._emit_updated()
         return False
 
     def _on_dbus_closed(self, server_id: int) -> bool:
@@ -882,7 +1080,10 @@ class NotifPanel(BasePanel):
         removed = self._store.remove_by_server_id(server_id)
         if removed is not None:
             self._dismissed.mark(removed.id, _tick_ms())
-            if self._is_open and self._widget is not None:
+            if not self._is_open and self._unread > 0:
+                self._unread = min(self._unread, len(self._store.items))
+                self._emit_updated()
+            elif self._is_open and self._widget is not None:
                 self._list_sig = None
                 self._refresh_ui()
         return False
@@ -902,7 +1103,11 @@ class NotifPanel(BasePanel):
                 cand = cand[:-8]
             if cand in self._desktop_ids:
                 return self._desktop_ids[cand]
-            direct = f"{desktop_entry}.desktop" if not desktop_entry.endswith(".desktop") else desktop_entry
+            direct = (
+                f"{desktop_entry}.desktop"
+                if not desktop_entry.endswith(".desktop")
+                else desktop_entry
+            )
             try:
                 if Gio.DesktopAppInfo.new(direct) is not None:
                     return direct
@@ -1061,6 +1266,9 @@ class NotifPanel(BasePanel):
             background-color: {pill_hover.to_css()};
             color: {theme.text.to_css()};
         }}
+        .pq-notif-muted-btn {{
+            color: {theme.accent.to_css()};
+        }}
         .pq-notif-empty-title {{
             color: {theme.text.to_css()};
             font-size: 14px;
@@ -1169,21 +1377,42 @@ class NotifPanel(BasePanel):
 
     # --- Panel lifecycle ---
 
+    def _start_age_timer(self) -> None:
+        if self._age_timer is None and self._is_open and not self._stopped:
+            self._age_timer = GLib.timeout_add_seconds(AGE_REFRESH_S, self._on_age_tick)
+
+    def _stop_age_timer(self) -> None:
+        if self._age_timer is not None:
+            GLib.source_remove(self._age_timer)
+            self._age_timer = None
+
+    def _on_age_tick(self) -> bool:
+        if self._stopped or not self._is_open:
+            self._age_timer = None
+            return False
+        if self._widget is not None and self._store.items:
+            self._refresh_ui()
+        return True
+
     def on_open(self) -> None:
         super().on_open()
         self._sync_cfg()
+        had_unread = self._unread > 0
         self._unread = 0
         self._theme_sig = None
         self._list_sig = None
         self._apply_css()
         self._refresh_dnd_async()
         self._refresh_ui()
+        self._start_age_timer()
+        if had_unread:
+            self._emit_updated()
 
     def on_close(self) -> None:
         super().on_close()
+        self._stop_age_timer()
         self._cancel_clear_arm()
-        self._swipe_item_id = None
-        self._swipe_active = False
+        self._reset_swipe()
 
     def on_event(self, event_name: str, payload: Any = None) -> None:
         if event_name == "config_changed":
@@ -1206,7 +1435,9 @@ class NotifPanel(BasePanel):
 
     def shutdown(self) -> None:
         self._stopped = True
+        self._stop_age_timer()
         self._cancel_clear_arm()
+        self._reset_swipe()
         self._monitor.stop()
         if self._css_attached:
             screen = Gdk.Screen.get_default()
@@ -1218,10 +1449,12 @@ class NotifPanel(BasePanel):
     # --- UI refresh ---
 
     def _on_head_size_allocate(self, _widget: Gtk.Widget, alloc: Gdk.Rectangle) -> None:
-        compact = alloc.width < COMPACT_DND_WIDTH_PX
-        if compact != self._compact_dnd:
-            self._compact_dnd = compact
-            self._dnd_lbl.set_visible(not compact)
+        if not self._compact_dnd and alloc.width < COMPACT_DND_ENTER_PX:
+            self._compact_dnd = True
+            self._dnd_lbl.set_visible(False)
+        elif self._compact_dnd and alloc.width > COMPACT_DND_EXIT_PX:
+            self._compact_dnd = False
+            self._dnd_lbl.set_visible(True)
 
     def _sync_header(self) -> None:
         if self._widget is None:
@@ -1283,6 +1516,7 @@ class NotifPanel(BasePanel):
         groups = self._store.grouped()
         if not groups:
             self._list_sig = ()
+            _clear_children(self._list_box)
             self._msg_title.set_text("You're all caught up")
             self._msg_sub.set_text("New notifications from your apps show up here")
             self._body_stack.set_visible_child_name("message")
@@ -1293,7 +1527,17 @@ class NotifPanel(BasePanel):
         sig = tuple(
             (
                 app,
-                tuple((it.id, it.title, _relative_time(now_ms, it.at_ms)) for it in items),
+                is_muted(app, self._muted_apps),
+                tuple(
+                    (
+                        it.id,
+                        it.title,
+                        _first_line(it.body),
+                        it.app_icon,
+                        _relative_time(now_ms, it.at_ms),
+                    )
+                    for it in items
+                ),
             )
             for app, items in groups
         )
@@ -1301,22 +1545,24 @@ class NotifPanel(BasePanel):
             return
         self._list_sig = sig
 
-        for child in self._list_box.get_children():
-            self._list_box.remove(child)
+        self._reset_swipe()
+        _clear_children(self._list_box)
 
         for app, items in groups:
-            grp_lbl = Gtk.Label(label=app)
+            muted = is_muted(app, self._muted_apps)
+            grp_text = f"{app} · Muted" if muted else app
+            grp_lbl = Gtk.Label(label=grp_text)
             grp_lbl.get_style_context().add_class("pq-notif-group")
             grp_lbl.set_xalign(0.0)
             grp_lbl.set_margin_start(4)
             grp_lbl.set_ellipsize(Pango.EllipsizeMode.END)
             self._list_box.pack_start(grp_lbl, False, False, 0)
             for item in items:
-                self._list_box.pack_start(self._build_card(item, now_ms), False, False, 0)
+                self._list_box.pack_start(self._build_card(item, now_ms, muted), False, False, 0)
 
         self._list_box.show_all()
 
-    def _build_card(self, item: NotifItem, now_ms: int) -> Gtk.Widget:
+    def _build_card(self, item: NotifItem, now_ms: int, muted: bool) -> Gtk.Widget:
         overlay = Gtk.Overlay()
 
         card_evt = Gtk.EventBox()
@@ -1363,11 +1609,249 @@ class NotifPanel(BasePanel):
         row.pack_start(col, True, True, 0)
         card_evt.add(row)
 
-        card_evt.connect("button-press-event", self._on_card_press, item.id)
-        card_evt.connect("motion-notify-event", self._on_card_motion, item.id)
-        card_evt.connect("button-release-event", self._on_card_release, item.id)
+        card_evt.connect("button-press-event", self._on_card_press, item.id, overlay)
+        card_evt.connect("motion-notify-event", self._on_card_motion, item.id, overlay)
+        card_evt.connect("button-release-event", self._on_card_release, item.id, overlay)
+        card_evt.connect("grab-broken-event", self._on_card_grab_broken, item.id)
         overlay.add(card_evt)
 
-        # Top-right overlay controls (Mute + Dismiss) never trigger card open or swipe.
+        # Top-right overlay controls (Mute/Unmute + Dismiss) never trigger card open or swipe.
         actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
-        actions.set_halign(Gtk.Align
+        actions.set_halign(Gtk.Align.END)
+        actions.set_valign(Gtk.Align.START)
+        actions.set_margin_top(6)
+        actions.set_margin_end(6)
+
+        mute_btn = Gtk.Button()
+        mute_btn.set_relief(Gtk.ReliefStyle.NONE)
+        mute_btn.set_focus_on_click(False)
+        m_ctx = mute_btn.get_style_context()
+        m_ctx.add_class("pq-notif-icon-btn")
+        if muted:
+            m_ctx.add_class("pq-notif-muted-btn")
+            mute_btn.set_tooltip_text(f"Unmute notifications from {item.app}")
+            mute_icon_name = "notifications-disabled-symbolic"
+        else:
+            mute_btn.set_tooltip_text(f"Mute notifications from {item.app}")
+            mute_icon_name = "audio-volume-muted-symbolic"
+        mute_img = Gtk.Image.new_from_icon_name(mute_icon_name, Gtk.IconSize.MENU)
+        mute_img.set_pixel_size(12)
+        mute_btn.set_image(mute_img)
+        mute_btn.connect("clicked", self._on_mute_clicked, item.app)
+
+        dismiss_btn = Gtk.Button()
+        dismiss_btn.set_relief(Gtk.ReliefStyle.NONE)
+        dismiss_btn.set_focus_on_click(False)
+        dismiss_btn.get_style_context().add_class("pq-notif-icon-btn")
+        dismiss_btn.set_tooltip_text("Dismiss")
+        d_img = Gtk.Image.new_from_icon_name("window-close-symbolic", Gtk.IconSize.MENU)
+        d_img.set_pixel_size(12)
+        dismiss_btn.set_image(d_img)
+        dismiss_btn.connect("clicked", self._on_dismiss_clicked, item.id)
+
+        actions.pack_start(mute_btn, False, False, 0)
+        actions.pack_start(dismiss_btn, False, False, 0)
+        overlay.add_overlay(actions)
+        return overlay
+
+    # --- Header & card action handlers ---
+
+    def _cancel_clear_arm(self) -> None:
+        self._clear_armed_ms = None
+        if self._clear_timer is not None:
+            GLib.source_remove(self._clear_timer)
+            self._clear_timer = None
+
+    def _on_clear_arm_expired(self) -> bool:
+        self._clear_timer = None
+        self._clear_armed_ms = None
+        self._sync_header()
+        return False
+
+    def _on_clear_all_clicked(self, _button: Gtk.Button) -> None:
+        if not self._store.items:
+            return
+        now = _tick_ms()
+        if self._clear_armed_ms is None or (now - self._clear_armed_ms) > CLEAR_CONFIRM_MS:
+            self._cancel_clear_arm()
+            self._clear_armed_ms = now
+            self._clear_timer = GLib.timeout_add(
+                CLEAR_CONFIRM_MS + 50, self._on_clear_arm_expired
+            )
+            self._sync_header()
+            return
+
+        self._cancel_clear_arm()
+        removed_items = self._store.clear()
+        self._dismissed.mark_all([it.id for it in removed_items], now)
+        server_ids = [it.server_id for it in removed_items if it.server_id > 0]
+        if server_ids:
+            run_background(lambda sids=server_ids: _close_server_notifications(sids))
+        self._unread = 0
+        self._list_sig = None
+        self._emit_updated()
+        self._refresh_ui()
+
+    def _on_toggle_dnd(self, _button: Gtk.Button) -> None:
+        target = not self._dnd
+        self._dnd = target
+        backend = self._dnd_backend
+        if backend is None:
+            self._dnd_pending = None
+            self._sync_header()
+            return
+
+        self._dnd_pending = (target, _tick_ms())
+        self._sync_header()
+
+        def _done(ok: Any, err: Optional[Exception]) -> None:
+            if self._stopped:
+                return
+            if err is not None or not ok:
+                self._dnd_pending = None
+                self._refresh_dnd_async()
+                return
+            self._refresh_dnd_async()
+
+        run_background(lambda b=backend, v=target: _write_os_dnd(b, v), _done)
+
+    def _on_dismiss_clicked(self, _button: Gtk.Button, item_id: int) -> None:
+        self._dismiss_item(item_id)
+
+    def _dismiss_item(self, item_id: int) -> None:
+        removed = self._store.remove(item_id)
+        if removed is None:
+            return
+        self._dismissed.mark(removed.id, _tick_ms())
+        if removed.server_id > 0:
+            sid = removed.server_id
+            run_background(lambda s=sid: _close_server_notifications([s]))
+        self._unread = min(self._unread, len(self._store.items))
+        self._list_sig = None
+        self._emit_updated()
+        self._refresh_ui()
+
+    def _on_mute_clicked(self, _button: Gtk.Button, app_name: str) -> None:
+        if not app_name.strip():
+            return
+        if is_muted(app_name, self._muted_apps):
+            updated = unmuted_without(self._muted_apps, app_name)
+        else:
+            updated = muted_with(self._muted_apps, app_name)
+        self._muted_apps = updated
+        self._list_sig = None
+        self._refresh_ui()
+
+        snapshot = list(updated)
+
+        def _persist() -> bool:
+            with self._muted_save_lock:
+                return _save_muted_apps_toml(snapshot)
+
+        def _done(ok: Any, err: Optional[Exception]) -> None:
+            if self._stopped or err is not None or not ok:
+                return
+            reload_fn = getattr(self.app, "reload_config", None)
+            if callable(reload_fn):
+                reload_fn()
+
+        run_background(_persist, _done)
+
+    def _open_item(self, item: NotifItem) -> None:
+        app_name = item.app
+        desktop_id = item.desktop_id
+        collapse = getattr(self.app, "collapse", None)
+        if callable(collapse):
+            collapse()
+        run_background(lambda a=app_name, d=desktop_id: _open_notification_app(a, d))
+
+    # --- Swipe-to-dismiss & card click handling ---
+
+    def _reset_swipe(self) -> None:
+        card = self._swipe_card
+        if card is not None:
+            card.set_margin_start(0)
+            card.set_margin_end(0)
+            card.set_opacity(1.0)
+        self._swipe_card = None
+        self._swipe_item_id = None
+        self._swipe_active = False
+        self._swipe_cancelled = False
+
+    def _on_card_press(
+        self,
+        _widget: Gtk.Widget,
+        event: Gdk.EventButton,
+        item_id: int,
+        card_widget: Gtk.Widget,
+    ) -> bool:
+        if event.button != 1:
+            return False
+        self._reset_swipe()
+        self._swipe_item_id = item_id
+        self._swipe_card = card_widget
+        self._swipe_start_x = float(event.x_root)
+        self._swipe_start_y = float(event.y_root)
+        return True
+
+    def _on_card_motion(
+        self,
+        _widget: Gtk.Widget,
+        event: Gdk.EventMotion,
+        item_id: int,
+        card_widget: Gtk.Widget,
+    ) -> bool:
+        if self._swipe_item_id != item_id or self._swipe_cancelled:
+            return False
+        dx = float(event.x_root) - self._swipe_start_x
+        dy = float(event.y_root) - self._swipe_start_y
+        if not self._swipe_active:
+            if abs(dy) >= SWIPE_START_PX and abs(dy) > abs(dx):
+                self._swipe_cancelled = True
+                return False
+            if abs(dx) >= SWIPE_START_PX and abs(dx) > abs(dy):
+                self._swipe_active = True
+            else:
+                return False
+
+        card_widget.set_margin_start(max(0, int(round(dx))))
+        card_widget.set_margin_end(max(0, int(round(-dx))))
+        fade = max(0.25, 1.0 - abs(dx) / (SWIPE_DISMISS_PX * 1.4))
+        card_widget.set_opacity(fade)
+        return True
+
+    def _on_card_release(
+        self,
+        _widget: Gtk.Widget,
+        event: Gdk.EventButton,
+        item_id: int,
+        card_widget: Gtk.Widget,
+    ) -> bool:
+        if event.button != 1 or self._swipe_item_id != item_id:
+            return False
+        dx = float(event.x_root) - self._swipe_start_x
+        dy = float(event.y_root) - self._swipe_start_y
+        was_active = self._swipe_active
+        was_cancelled = self._swipe_cancelled
+        self._reset_swipe()
+
+        if was_active:
+            if abs(dx) >= SWIPE_DISMISS_PX:
+                self._dismiss_item(item_id)
+            return True
+
+        if not was_cancelled and abs(dx) < SWIPE_START_PX and abs(dy) < SWIPE_START_PX:
+            item = self._store.get(item_id)
+            if item is not None:
+                self._open_item(item)
+        return True
+
+    def _on_card_grab_broken(
+        self,
+        _widget: Gtk.Widget,
+        _event: Any,
+        item_id: int,
+    ) -> bool:
+        if self._swipe_item_id == item_id:
+            self._reset_swipe()
+        return False
