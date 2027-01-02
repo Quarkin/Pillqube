@@ -67,9 +67,33 @@ _SKIP_DIRS: frozenset[str] = frozenset(
     )
 )
 
+_GENERIC_EXES: frozenset[str] = frozenset(
+    (
+        "env",
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "python",
+        "python3",
+        "perl",
+        "ruby",
+        "java",
+        "mono",
+        "node",
+        "electron",
+        "flatpak",
+        "snap",
+        "xdg-open",
+        "gtk-launch",
+    )
+)
+
 _WID_RE = re.compile(r"^(?:0x[0-9a-fA-F]+|\d+)$")
 _DATE_LIKE_RE = re.compile(r"^\d{1,4}[-/]\d{1,2}[-/]\d{1,4}$")
 _WORD_SPLIT_RE = re.compile(r"[\s\-_.\/]+")
+_PCT_ADD_SUB_RE = re.compile(r"^(.+?)\s*([+-])\s*(\d+(?:\.\d+)?)\s*%\s*$")
+_PCT_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%(?!\s*[\d.(+-])")
 
 _BIN_OPS: dict[type[ast.operator], Callable[[Any, Any], Any]] = {
     ast.Add: operator.add,
@@ -116,6 +140,12 @@ _SETTINGS_PAGES: tuple[tuple[str, str, str, str], ...] = (
     ("Desklets", "desktop widgets", "desklets", ""),
     ("Extensions", "addons cinnamon extensions", "extensions", ""),
 )
+
+
+def _clear_children(container: Gtk.Container) -> None:
+    for child in container.get_children():
+        container.remove(child)
+        child.destroy()
 
 
 # --- Domain types ---
@@ -240,15 +270,25 @@ class WindowItem:
 
 
 def eval_math(raw: str) -> Optional[str]:
-    """Safely evaluate basic arithmetic expressions with strict resource caps."""
+    """Safely evaluate basic arithmetic, percentages (``200*15%``, ``200+10%``), and powers."""
     text = raw.strip()
     if not text or len(text) > 128 or _DATE_LIKE_RE.fullmatch(text):
         return None
     normalized = text.replace("×", "*").replace("÷", "/").replace("−", "-")
-    if not any(ch in normalized for ch in "+-*/%"):
+    if not any(ch in normalized for ch in "+-*/%^"):
         return None
-    if not re.fullmatch(r"[\d\s+\-*/%.()]+", normalized):
+    if not re.fullmatch(r"[\d\s+\-*/%.()^]+", normalized):
         return None
+
+    # Rewrite natural percentages (e.g. "200 + 10%" -> "(200) + ((200) * (10 / 100))").
+    pct_match = _PCT_ADD_SUB_RE.fullmatch(normalized)
+    if pct_match and "%" not in pct_match.group(1):
+        lhs, op_ch, pct_val = pct_match.groups()
+        normalized = f"({lhs}) {op_ch} (({lhs}) * ({pct_val} / 100))"
+    elif "%" in normalized:
+        normalized = _PCT_TOKEN_RE.sub(r"(\1/100)", normalized)
+
+    normalized = normalized.replace("^", "**")
 
     try:
         tree = ast.parse(normalized, mode="eval")
@@ -265,7 +305,11 @@ def eval_math(raw: str) -> Optional[str]:
             raise ValueError("expression too complex")
         if isinstance(node, ast.Expression):
             return _eval(node.body)
-        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, (int, float))
+            and not isinstance(node.value, bool)
+        ):
             val = node.value
             if abs(val) > 1e18 or not math.isfinite(float(val)):
                 raise ValueError("value out of range")
@@ -277,11 +321,15 @@ def eval_math(raw: str) -> Optional[str]:
             left = _eval(node.left)
             right = _eval(node.right)
             if isinstance(node.op, ast.Pow):
-                if abs(right) > 100 or (abs(left) > 1e6 and abs(right) > 6):
+                if abs(right) > 64 or (abs(left) > 1000 and abs(right) > 10):
                     raise ValueError("exponent too large")
             if isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)) and right == 0:
                 raise ZeroDivisionError
             res = _BIN_OPS[type(node.op)](left, right)
+            if not isinstance(res, (int, float)) or isinstance(res, bool):
+                raise ValueError("unsupported result")
+            if isinstance(res, int) and res.bit_length() > 64:
+                raise ValueError("integer overflow")
             if not math.isfinite(float(res)) or abs(res) > 1e18:
                 raise ValueError("result out of range")
             return res
@@ -374,16 +422,24 @@ def moved_index(
 
 
 class Recent:
-    """Atomic JSON history of up to ``MAX_RECENT`` recently opened search items."""
+    """Atomic, sealing-aware JSON history of up to ``MAX_RECENT`` recently opened search items."""
 
-    def __init__(self, path: Optional[Path] = None, items: Optional[list[Found]] = None) -> None:
+    def __init__(
+        self,
+        path: Optional[Path] = None,
+        items: Optional[list[Found]] = None,
+        *,
+        locked: bool = False,
+    ) -> None:
         self._path = path
         self._items: list[Found] = list(items)[:MAX_RECENT] if items is not None else []
-        self._loaded = path is None
+        self._locked = locked
+        self._loaded = (path is None) or (not locked)
 
-    @classmethod
-    def load(cls, path: Path) -> Recent:
-        raw = kept.load(path, list, expected_type=list)
+    @staticmethod
+    def _parse_raw(raw: Any) -> list[Found]:
+        if not isinstance(raw, list):
+            return []
         parsed: list[Found] = []
         seen: set[tuple[TargetKind, str]] = set()
         for entry in raw:
@@ -397,22 +453,40 @@ class Recent:
             parsed.append(item)
             if len(parsed) >= MAX_RECENT:
                 break
-        inst = cls(path=path, items=parsed)
-        inst._loaded = True
-        return inst
+        return parsed
+
+    @classmethod
+    def load(cls, path: Path) -> Recent:
+        try:
+            raw = kept.try_load(path, list, expected_type=list)
+        except kept.SealedFileError as exc:
+            logger.warning("search history is sealed and locked: %s", exc)
+            return cls(path=path, items=[], locked=True)
+        except (OSError, ValueError) as exc:
+            logger.debug("reading %s failed: %s", path, exc)
+            if kept.is_damaged(exc):
+                try:
+                    kept.put_aside(path)
+                except OSError:
+                    pass
+            return cls(path=path, items=[], locked=False)
+        return cls(path=path, items=cls._parse_raw(raw), locked=False)
 
     @property
     def is_loaded(self) -> bool:
-        return self._loaded
+        return self._loaded and not self._locked
 
     def list_items(self) -> list[Found]:
         return list(self._items)
 
     def _save(self) -> None:
-        if self._path is None:
+        if self._path is None or self._locked:
             return
+        use_seal = kept.has_sealer() or kept.is_sealed_file(self._path)
         try:
-            kept.save(self._path, [item.to_dict() for item in self._items])
+            kept.save(self._path, [item.to_dict() for item in self._items], seal=use_seal)
+        except kept.SealedFileError as exc:
+            logger.warning("search history save skipped (keyring locked): %s", exc)
         except Exception as exc:  # noqa: BLE001
             logger.debug("search history save failed: %s", exc)
 
@@ -501,6 +575,7 @@ def _cmd_env() -> dict[str, str]:
 def _list_open_windows() -> list[WindowItem]:
     """List open non-Pillqube X11 windows via ``wmctrl`` (single call) or ``xdotool``."""
     my_pid = str(os.getpid())
+    env = _cmd_env()
     windows: list[WindowItem] = []
 
     if shutil.which("wmctrl"):
@@ -512,7 +587,7 @@ def _list_open_windows() -> list[WindowItem]:
                 encoding="utf-8",
                 errors="replace",
                 timeout=1.0,
-                env=_cmd_env(),
+                env=env,
                 check=False,
             )
             if proc.returncode == 0:
@@ -520,9 +595,15 @@ def _list_open_windows() -> list[WindowItem]:
                     parts = line.split(None, 5)
                     if len(parts) < 5:
                         continue
-                    wid, _desk, pid, wm_class = parts[0], parts[1], parts[2], parts[3]
+                    wid, desk, pid, wm_class = parts[0], parts[1], parts[2], parts[3]
                     title = parts[5].strip() if len(parts) >= 6 else ""
                     if pid == my_pid or not _WID_RE.fullmatch(wid):
+                        continue
+                    cls_low = wm_class.lower()
+                    # Skip Cinnamon's desktop icon background layer and sticky shell panels.
+                    if cls_low.startswith("desktop_window"):
+                        continue
+                    if desk == "-1" and cls_low.startswith(("cinnamon", "nemo-desktop", "mate-panel", "xfce4-panel")):
                         continue
                     windows.append(
                         WindowItem(wid=wid, title=title, wm_class=wm_class, pid=pid)
@@ -538,7 +619,7 @@ def _list_open_windows() -> list[WindowItem]:
                 capture_output=True,
                 text=True,
                 timeout=0.8,
-                env=_cmd_env(),
+                env=env,
                 check=False,
             )
             if proc.returncode == 0:
@@ -551,6 +632,7 @@ def _list_open_windows() -> list[WindowItem]:
                         capture_output=True,
                         text=True,
                         timeout=0.4,
+                        env=env,
                         check=False,
                     )
                     pid = pid_p.stdout.strip() if pid_p.returncode == 0 else ""
@@ -561,9 +643,12 @@ def _list_open_windows() -> list[WindowItem]:
                         capture_output=True,
                         text=True,
                         timeout=0.4,
+                        env=env,
                         check=False,
                     )
                     wm_class = cls_p.stdout.strip() if cls_p.returncode == 0 else ""
+                    if wm_class.lower().startswith("desktop_window"):
+                        continue
                     name_p = subprocess.run(
                         ["xdotool", "getwindowname", wid],
                         capture_output=True,
@@ -571,6 +656,7 @@ def _list_open_windows() -> list[WindowItem]:
                         encoding="utf-8",
                         errors="replace",
                         timeout=0.4,
+                        env=env,
                         check=False,
                     )
                     title = name_p.stdout.strip() if name_p.returncode == 0 else ""
@@ -588,7 +674,11 @@ def _windows_matching_app(app: AppItem, windows: list[WindowItem]) -> list[Windo
     if not windows:
         return []
     keys: set[str] = set()
-    stem = app.desktop_id[:-8].lower() if app.desktop_id.lower().endswith(".desktop") else app.desktop_id.lower()
+    stem = (
+        app.desktop_id[:-8].lower()
+        if app.desktop_id.lower().endswith(".desktop")
+        else app.desktop_id.lower()
+    )
     if len(stem) >= 3:
         keys.add(stem)
         tail = stem.rsplit(".", 1)[-1]
@@ -596,7 +686,7 @@ def _windows_matching_app(app: AppItem, windows: list[WindowItem]) -> list[Windo
             keys.add(tail)
     if app.exe:
         exe_low = Path(app.exe).name.lower()
-        if len(exe_low) >= 3:
+        if len(exe_low) >= 3 and exe_low not in _GENERIC_EXES:
             keys.add(exe_low)
     name_low = app.name.strip().lower()
     if len(name_low) >= 3:
@@ -623,6 +713,7 @@ def _activate_window(wid: str) -> bool:
                 ["wmctrl", "-ia", wid],
                 capture_output=True,
                 timeout=0.8,
+                env=_cmd_env(),
                 check=False,
             )
             if proc.returncode == 0:
@@ -635,6 +726,7 @@ def _activate_window(wid: str) -> bool:
                 ["xdotool", "windowactivate", wid],
                 capture_output=True,
                 timeout=0.8,
+                env=_cmd_env(),
                 check=False,
             )
             if proc.returncode == 0:
@@ -693,7 +785,7 @@ def _search_user_files(query: str, cancel_event: threading.Event) -> list[str]:
         if cancel_event.is_set() or time.monotonic() >= deadline or visited >= MAX_SCAN_ENTRIES:
             break
         root_depth = len(root.parts)
-        for cur_dir, subdirs, files in os.walk(root):
+        for cur_dir, subdirs, files in os.walk(root, followlinks=False):
             if cancel_event.is_set() or time.monotonic() >= deadline or visited >= MAX_SCAN_ENTRIES:
                 break
             cur_path = Path(cur_dir)
@@ -706,15 +798,17 @@ def _search_user_files(query: str, cancel_event: threading.Event) -> list[str]:
                     if not d.startswith(".") and d not in _SKIP_DIRS
                 ]
             for dname in subdirs:
+                if visited >= MAX_SCAN_ENTRIES:
+                    break
                 visited += 1
                 _check_entry(dname, os.path.join(cur_dir, dname))
             for fname in files:
+                if visited >= MAX_SCAN_ENTRIES:
+                    break
                 if fname.startswith("."):
                     continue
                 visited += 1
                 _check_entry(fname, os.path.join(cur_dir, fname))
-                if visited >= MAX_SCAN_ENTRIES:
-                    break
 
     scored.sort(key=lambda pair: (-pair[0], pair[1].lower()))
     return [path for _sc, path in scored[:MAX_FILES_SHOWN]]
@@ -839,6 +933,7 @@ class SearchPanel(BasePanel):
         self._web_meant: bool = False
         self._failed: bool = False
         self._entry_focused: bool = False
+        self._clearing: bool = False
         self._new_window_apps: list[str] = []
         self._stopped: bool = False
 
@@ -1123,7 +1218,11 @@ class SearchPanel(BasePanel):
         self._cancel_pending_file_scan()
         self._release_focus()
         if self._widget is not None:
-            self._entry.set_text("")
+            self._clearing = True
+            try:
+                self._entry.set_text("")
+            finally:
+                self._clearing = False
         self._only = None
         self._files.clear()
         self._windows.clear()
@@ -1209,11 +1308,13 @@ class SearchPanel(BasePanel):
             return
 
         # Keep previous file matches that still fit while the new scan runs.
-        q_tokens = query.lower().split()
+        q_low = query.lower()
+        q_tokens = q_low.split()
+        match_full = os.sep in q_low
         self._files = [
             p
             for p in self._files
-            if all(tok in Path(p).name.lower() for tok in q_tokens)
+            if all(tok in (p.lower() if match_full else Path(p).name.lower()) for tok in q_tokens)
         ]
         self._refresh_found()
 
@@ -1367,10 +1468,10 @@ class SearchPanel(BasePanel):
 
         if self._shows_recent():
             if not self._found:
+                _clear_children(self._recent_grid)
                 self._body_stack.set_visible_child_name("hint")
                 return
-            for child in self._recent_grid.get_children():
-                self._recent_grid.remove(child)
+            _clear_children(self._recent_grid)
             count = min(len(self._found), MAX_RECENT)
             rows = max(1, math.ceil(count / float(RECENT_COLS)))
             for idx in range(count):
@@ -1386,11 +1487,11 @@ class SearchPanel(BasePanel):
             return
 
         if not self._found:
+            _clear_children(self._results_box)
             self._body_stack.set_visible_child_name("hint")
             return
 
-        for child in self._results_box.get_children():
-            self._results_box.remove(child)
+        _clear_children(self._results_box)
         for idx, item in enumerate(self._found):
             row_w, detail_lbl, action_btn = self._build_result_row(idx, item)
             self._row_widgets.append(row_w)
@@ -1466,7 +1567,6 @@ class SearchPanel(BasePanel):
         inner.pack_end(detail_lbl, False, False, 0)
 
         open_btn.add(inner)
-        # Clicking the web row directly explicitly confirms searching online.
         open_btn.connect("clicked", lambda _b, i=index: self._run(i, show=False))
         box.pack_start(open_btn, True, True, 0)
 
@@ -1561,23 +1661,26 @@ class SearchPanel(BasePanel):
             return
         self._run(self._selected, show=show)
 
-    def _finish_open(self, index: int) -> None:
-        if 0 <= index < len(self._found):
-            chosen = self._found[index]
-            if chosen.target.kind is TargetKind.WINDOW:
-                parent_app = self._apps_by_id.get(chosen.target.extra)
-                if parent_app is not None:
-                    self._recent.add(
-                        Found(
-                            name=parent_app.name,
-                            detail=parent_app.generic_name or "App",
-                            target=Target(TargetKind.APP, parent_app.desktop_id),
-                            icon_str=parent_app.icon_str,
-                            app_id=parent_app.desktop_id,
-                        )
+    def _record_recent(self, chosen: Found) -> None:
+        if chosen.target.kind is TargetKind.WINDOW:
+            parent_app = self._apps_by_id.get(chosen.target.extra)
+            if parent_app is not None:
+                self._recent.add(
+                    Found(
+                        name=parent_app.name,
+                        detail=parent_app.generic_name or "App",
+                        target=Target(TargetKind.APP, parent_app.desktop_id),
+                        icon_str=parent_app.icon_str,
+                        app_id=parent_app.desktop_id,
                     )
-            else:
-                self._recent.add(chosen)
+                )
+        else:
+            self._recent.add(chosen)
+
+    def _finish_open(self, chosen: Found, *, gen: Optional[int] = None) -> None:
+        self._record_recent(chosen)
+        if gen is not None and gen != self._open_gen:
+            return
         self._failed = False
         self._release_focus()
         if hasattr(self.app, "collapse"):
@@ -1599,6 +1702,7 @@ class SearchPanel(BasePanel):
         self._selected = index
         item = self._found[index]
         target = item.target
+        gen = self._open_gen
 
         if target.kind is TargetKind.ANSWER:
             clip = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
@@ -1618,7 +1722,7 @@ class SearchPanel(BasePanel):
             url = WEB_SEARCH_URL + urllib.parse.quote(target.value, safe="")
             try:
                 Gio.AppInfo.launch_default_for_uri(url, None)
-                self._finish_open(index)
+                self._finish_open(item)
             except GLib.Error:
                 self._failed = True
                 self._sync_selection_styles()
@@ -1627,22 +1731,26 @@ class SearchPanel(BasePanel):
         if target.kind is TargetKind.PAGE:
             ok = _open_settings_page(target.value, target.extra)
             if ok:
-                self._finish_open(index)
+                self._finish_open(item)
             else:
                 self._failed = True
                 self._sync_selection_styles()
             return
 
         if target.kind is TargetKind.FILE:
+            if not os.path.exists(target.value):
+                self._failed = True
+                self._sync_selection_styles()
+                return
             if show:
                 path_val = target.value
                 run_background(lambda p=path_val: _reveal_in_file_manager(p))
-                self._finish_open(index)
+                self._finish_open(item)
                 return
             try:
                 uri = Path(target.value).as_uri()
                 Gio.AppInfo.launch_default_for_uri(uri, None)
-                self._finish_open(index)
+                self._finish_open(item)
             except (ValueError, GLib.Error):
                 self._failed = True
                 self._sync_selection_styles()
@@ -1652,10 +1760,10 @@ class SearchPanel(BasePanel):
             wid = target.value
 
             def _done(ok: Any, _err: Optional[Exception]) -> None:
-                if self._stopped:
+                if self._stopped or gen != self._open_gen:
                     return
                 if ok:
-                    self._finish_open(index)
+                    self._finish_open(item, gen=gen)
                 else:
                     self._failed = True
                     self._sync_selection_styles()
@@ -1678,12 +1786,12 @@ class SearchPanel(BasePanel):
             wid = matching_wins[0].wid
 
             def _after_activate(ok: Any, _err: Optional[Exception]) -> None:
-                if self._stopped:
+                if self._stopped or gen != self._open_gen:
                     return
                 if ok:
-                    self._finish_open(index)
+                    self._finish_open(item, gen=gen)
                 elif self._launch_desktop_app(desktop_id):
-                    self._finish_open(index)
+                    self._finish_open(item, gen=gen)
                 else:
                     self._failed = True
                     self._sync_selection_styles()
@@ -1692,7 +1800,7 @@ class SearchPanel(BasePanel):
             return
 
         if self._launch_desktop_app(desktop_id):
-            self._finish_open(index)
+            self._finish_open(item)
         else:
             self._failed = True
             self._sync_selection_styles()
@@ -1709,6 +1817,8 @@ class SearchPanel(BasePanel):
         self._refresh_found()
 
     def _on_entry_changed(self, _entry: Gtk.Entry) -> None:
+        if self._clearing:
+            return
         self._trigger_search()
 
     def _on_entry_focus_in(self, _widget: Gtk.Widget, _event: Any) -> bool:
@@ -1730,6 +1840,10 @@ class SearchPanel(BasePanel):
                 self._release_focus()
                 if hasattr(self.app, "collapse"):
                     self.app.collapse()
+            return True
+
+        if keyval == Gdk.KEY_BackSpace and not self._entry.get_text() and self._only is not None:
+            self.set_only(None)
             return True
 
         if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
