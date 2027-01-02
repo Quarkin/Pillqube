@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import date
 from enum import Enum
@@ -13,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import threading
 import time
@@ -49,11 +51,13 @@ logger = logging.getLogger(__name__)
 # Sizing & timing constants
 CARD_W_PX = 112
 CARD_H_PX = 63  # 16:9, fits two rows inside the 260 px default expanded island
+CARD_GAP_PX = 8
 CARD_RADIUS_PX = 12.0
 RING_PX = 2.5
 THUMB_DECODE_W = 288
 THUMB_DECODE_H = 162
 WHEEL_STEP_PX = 90.0
+SCROLL_LOOKAHEAD_COLS = 4
 
 FRESH_MS = 2 * 60 * 60_000  # 2 hours for remote listings
 LOCAL_FRESH_MS = 60_000  # 1 minute for local folder scans
@@ -62,6 +66,7 @@ DAILY_CHECK_SECONDS = 30 * 60
 
 MAX_IMAGE_BYTES = 20 * 1024 * 1024  # 20 MiB download / local file cap
 MAX_LOCAL_PICTURES = 120
+MAX_SCAN_FILES = 2000
 MAX_SCAN_DEPTH = 3
 REQUEST_TIMEOUT_S = 10.0
 
@@ -71,7 +76,6 @@ BING_ARCHIVE_URL = (
 )
 
 _IMAGE_EXTS: frozenset[str] = frozenset((".jpg", ".jpeg", ".png", ".webp", ".bmp"))
-_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 _WHITE = Rgba(0xFF, 0xFF, 0xFF, 0xFF)
@@ -86,6 +90,12 @@ def _now_ms() -> int:
 
 def _today_num() -> int:
     return date.today().toordinal()
+
+
+def _clear_children(container: Gtk.Container) -> None:
+    for child in container.get_children():
+        container.remove(child)
+        child.destroy()
 
 
 def _wall_dir() -> Path:
@@ -165,6 +175,17 @@ class _Shelf:
 
 
 @dataclass
+class _CardRef:
+    pick: Pick
+    local_path: Optional[str]
+    canvas: Gtk.DrawingArea
+    chk_box: Gtk.Widget
+    scrim: Gtk.Widget
+    pixbuf: Optional[GdkPixbuf.Pixbuf] = None
+    is_on: bool = False
+
+
+@dataclass
 class _Changes:
     """Coalesces rapid wallpaper clicks so only the latest queued pick applies next."""
 
@@ -232,14 +253,71 @@ def _safe_cache_name(raw_id: str, suffix: str = ".jpg") -> str:
     return f"{cleaned}{suffix}"
 
 
+def _same_path(a: Optional[str], b: Optional[str]) -> bool:
+    if not a or not b:
+        return False
+    return os.path.normpath(a) == os.path.normpath(b)
+
+
 def _validate_bing_url(url: str) -> Optional[str]:
-    if not url:
+    if not url or any(ch.isspace() for ch in url) or "\x00" in url:
         return None
     full = urllib.parse.urljoin(f"https://{BING_HOST}/", url.strip())
     parsed = urllib.parse.urlparse(full)
-    if parsed.scheme != "https" or parsed.netloc.lower() != BING_HOST:
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname != BING_HOST
+        or parsed.port not in (None, 443)
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
         return None
     return full
+
+
+class _BingRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> Optional[urllib.request.Request]:
+        safe = _validate_bing_url(newurl)
+        if safe is None:
+            raise urllib.error.URLError("Rejected unsafe redirect")
+        return super().redirect_request(req, fp, code, msg, headers, safe)
+
+
+_HTTP_OPENER = urllib.request.build_opener(_BingRedirectHandler())
+
+
+def _looks_like_image(data: bytes) -> bool:
+    if len(data) < 12:
+        return False
+    return (
+        data.startswith(b"\xff\xd8\xff")
+        or data.startswith(b"\x89PNG\r\n\x1a\n")
+        or (data.startswith(b"RIFF") and data[8:12] == b"WEBP")
+        or data.startswith(b"BM")
+    )
+
+
+def _read_regular_image_bytes(path: str | Path) -> Optional[bytes]:
+    p = Path(path)
+    try:
+        st = p.stat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > MAX_IMAGE_BYTES:
+            return None
+        with p.open("rb") as handle:
+            raw = handle.read(MAX_IMAGE_BYTES + 1)
+        if not raw or len(raw) > MAX_IMAGE_BYTES or not _looks_like_image(raw):
+            return None
+        return raw
+    except OSError:
+        return None
 
 
 def _rounded_rect(
@@ -261,7 +339,69 @@ def _rounded_rect(
     cr.close_path()
 
 
-# --- Comment-preserving TOML writer for [wallpapers] ---
+# --- Quote-aware comment-preserving TOML writer for [wallpapers] ---
+
+
+def _scan_multiline_state(line: str, current: Optional[str]) -> Optional[str]:
+    i = 0
+    n = len(line)
+    quote: Optional[str] = None
+    while i < n:
+        if current is not None:
+            if current == '"""' and line[i] == "\\":
+                i += 2
+                continue
+            if line.startswith(current, i):
+                current = None
+                i += 3
+                continue
+            i += 1
+            continue
+        ch = line[i]
+        if quote is not None:
+            if quote == '"' and ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch == "#":
+            break
+        if line.startswith('"""', i):
+            current = '"""'
+            i += 3
+            continue
+        if line.startswith("'''", i):
+            current = "'''"
+            i += 3
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+        i += 1
+    return current
+
+
+def _split_comment(text: str) -> tuple[str, str]:
+    quote: Optional[str] = None
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote is not None:
+            if quote == '"' and ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+        elif ch == "#":
+            return (text[:i], text[i:])
+        i += 1
+    return (text, "")
 
 
 def _format_toml_key(key: str) -> str:
@@ -274,6 +414,8 @@ def _format_toml_scalar(value: Any) -> str:
     if isinstance(value, int):
         return str(value)
     if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"cannot serialize non-finite float: {value!r}")
         return repr(value)
     if isinstance(value, str):
         return json.dumps(value, ensure_ascii=False)
@@ -339,6 +481,7 @@ def _save_wallpapers_cfg(section_val: str, daily_on: bool) -> bool:
     array_header_re = re.compile(r"^\s*\[\[([^\[\]]+)\]\]\s*(?:#.*)?$")
 
     out: list[str] = []
+    in_multiline: Optional[str] = None
     current_section = ""
     found_section = False
     written: set[str] = set()
@@ -350,6 +493,11 @@ def _save_wallpapers_cfg(section_val: str, daily_on: bool) -> bool:
             else ("\n" if raw_line.endswith("\n") else "")
         )
         line = raw_line[: len(raw_line) - len(ending)]
+
+        if in_multiline is not None:
+            in_multiline = _scan_multiline_state(line, in_multiline)
+            out.append(raw_line)
+            continue
 
         hdr = header_re.match(line)
         arr_hdr = array_header_re.match(line)
@@ -370,16 +518,18 @@ def _save_wallpapers_cfg(section_val: str, daily_on: bool) -> bool:
             for k in updates:
                 if k in written:
                     continue
-                km = re.match(rf"^(\s*{re.escape(k)}\s*=\s*)([^#\r\n]*)(#.*)?$", line)
+                km = re.match(rf"^(\s*{re.escape(k)}\s*=\s*)(.+)$", line)
                 if km:
-                    comment = f" {km.group(3)}" if km.group(3) else ""
-                    out.append(f"{km.group(1)}{updates[k]}{comment}{ending}")
+                    _val, comment = _split_comment(km.group(2))
+                    suffix = f" {comment}" if comment else ""
+                    out.append(f"{km.group(1)}{updates[k]}{suffix}{ending}")
                     written.add(k)
                     matched_key = k
                     break
             if matched_key is not None:
                 continue
 
+        in_multiline = _scan_multiline_state(line, in_multiline)
         out.append(raw_line)
 
     if current_section == "wallpapers":
@@ -417,10 +567,10 @@ def _save_wallpapers_cfg(section_val: str, daily_on: bool) -> bool:
             sec_tbl = raw_tbl["wallpapers"]
         sec_tbl["from"] = section_val
         sec_tbl["daily"] = bool(daily_on)
-        final_text = _dump_toml(raw_tbl)
         try:
+            final_text = _dump_toml(raw_tbl)
             config_mod.parse(final_text)
-        except config_mod.ConfigError:
+        except (ValueError, config_mod.ConfigError):
             return False
 
     try:
@@ -461,7 +611,8 @@ def _run_cmd(args: list[str], timeout: float = 4.0) -> tuple[bool, str]:
 def _strip_gsettings_val(raw: str) -> str:
     val = raw.strip()
     if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
-        return val[1:-1]
+        quote = val[0]
+        return val[1:-1].replace(f"\\{quote}", quote).replace("\\\\", "\\")
     return val
 
 
@@ -581,7 +732,7 @@ def _apply_desktop_wallpaper(path: str) -> Optional[str]:
                         applied = True
                         break
 
-    if not applied and "xfce" in desk and shutil.which("xfconf-query"):
+    if not applied and shutil.which("xfconf-query"):
         ok, out = _run_cmd(["xfconf-query", "-c", "xfce4-desktop", "-l"])
         if ok:
             for prop in out.splitlines():
@@ -602,7 +753,10 @@ def _apply_desktop_wallpaper(path: str) -> Optional[str]:
 
 
 def _load_saved_yours() -> Optional[str]:
-    data = kept.load(_yours_file(), dict, expected_type=dict)
+    try:
+        data = kept.try_load(_yours_file(), dict, expected_type=dict)
+    except (kept.SealedFileError, OSError, ValueError):
+        return None
     raw = data.get("path")
     if isinstance(raw, str) and os.path.isfile(raw):
         return raw
@@ -616,7 +770,7 @@ def _ensure_yours_saved() -> Optional[str]:
     current = _read_current_desktop_wallpaper()
     if current:
         try:
-            kept.save(_yours_file(), {"path": current})
+            kept.save(_yours_file(), {"path": current}, seal=False)
         except Exception:  # noqa: BLE001
             pass
         return current
@@ -626,39 +780,49 @@ def _ensure_yours_saved() -> Optional[str]:
 # --- Local & Featured source loaders ---
 
 
-def _scan_image_dirs(roots: list[Path]) -> list[Picture]:
+def _scan_image_dirs(
+    roots: list[Path],
+    *,
+    exclude_dirs: frozenset[str] = frozenset(),
+) -> list[Picture]:
     found: list[tuple[float, Path]] = []
     seen_real: set[str] = set()
+    scanned = 0
 
     for root in roots:
-        if not root.is_dir():
+        if not root.is_dir() or scanned >= MAX_SCAN_FILES:
             continue
         root_depth = len(root.parts)
-        for cur_dir, subdirs, files in os.walk(root):
+        for cur_dir, subdirs, files in os.walk(root, followlinks=False):
+            if scanned >= MAX_SCAN_FILES:
+                break
             cur_path = Path(cur_dir)
             if len(cur_path.parts) - root_depth >= MAX_SCAN_DEPTH:
                 subdirs[:] = []
             else:
-                subdirs[:] = sorted(d for d in subdirs if not d.startswith("."))
+                subdirs[:] = sorted(
+                    d for d in subdirs if not d.startswith(".") and d not in exclude_dirs
+                )
             for fname in sorted(files):
+                if scanned >= MAX_SCAN_FILES:
+                    break
                 if fname.startswith("."):
                     continue
                 fpath = cur_path / fname
                 if fpath.suffix.lower() not in _IMAGE_EXTS:
                     continue
+                scanned += 1
                 try:
+                    st = fpath.stat()
+                    if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > MAX_IMAGE_BYTES:
+                        continue
                     real = os.path.realpath(fpath)
                     if real in seen_real:
-                        continue
-                    st = fpath.stat()
-                    if st.st_size <= 0 or st.st_size > MAX_IMAGE_BYTES:
                         continue
                     seen_real.add(real)
                     found.append((st.st_mtime, fpath))
                 except OSError:
                     continue
-            if len(found) >= MAX_LOCAL_PICTURES * 2:
-                break
 
     found.sort(key=lambda pair: pair[0], reverse=True)
     pictures: list[Picture] = []
@@ -684,7 +848,7 @@ def _fetch_bing_list() -> tuple[list[Picture], Optional[str]]:
         method="GET",
     )
     try:
-        with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_S) as resp:
+        with _HTTP_OPENER.open(req, timeout=REQUEST_TIMEOUT_S) as resp:
             raw = resp.read(MAX_JSON_RESPONSE_BYTES + 1)
     except (urllib.error.URLError, TimeoutError, OSError):
         return ([], "Couldn't reach the wallpaper feed.")
@@ -740,23 +904,24 @@ def _list_section_pictures(section: Section) -> tuple[list[Picture], Optional[st
         )
         return (pics, None if pics else "No pictures in ~/Pictures yet.")
     if section is Section.SAVED:
-        pics = _scan_image_dirs([_wall_dir()])
+        pics = _scan_image_dirs([_wall_dir()], exclude_dirs=frozenset(("thumbs",)))
         return (pics, None if pics else "No saved wallpapers yet.")
     return _fetch_bing_list()
 
 
-def _download_bing_image(pic: Picture) -> tuple[Optional[Path], Optional[str]]:
+def _download_bing_image(pic: Picture) -> tuple[Optional[Path], Optional[str], bool]:
+    """Return ``(local_path, error_msg, freshly_downloaded)``."""
     if pic.local_path and os.path.isfile(pic.local_path):
-        return (Path(pic.local_path), None)
+        return (Path(pic.local_path), None, False)
     if not pic.remote_url:
-        return (None, "Picture source unavailable.")
+        return (None, "Picture source unavailable.", False)
     safe_url = _validate_bing_url(pic.remote_url)
     if safe_url is None:
-        return (None, "Picture source was rejected.")
+        return (None, "Picture source was rejected.", False)
 
     dest = _wall_dir() / _safe_cache_name(pic.id, ".jpg")
     if dest.is_file():
-        return (dest, None)
+        return (dest, None, False)
 
     req = urllib.request.Request(
         safe_url,
@@ -764,22 +929,26 @@ def _download_bing_image(pic: Picture) -> tuple[Optional[Path], Optional[str]]:
         method="GET",
     )
     try:
-        with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_S * 2) as resp:
+        with _HTTP_OPENER.open(req, timeout=REQUEST_TIMEOUT_S * 2) as resp:
             raw = resp.read(MAX_IMAGE_BYTES + 1)
     except (urllib.error.URLError, TimeoutError, OSError):
-        return (None, "Couldn't download that picture.")
+        return (None, "Couldn't download that picture.", False)
 
-    if not raw or len(raw) > MAX_IMAGE_BYTES:
-        return (None, "Downloaded picture was invalid.")
+    if not raw or len(raw) > MAX_IMAGE_BYTES or not _looks_like_image(raw):
+        return (None, "Downloaded picture was invalid.", False)
     try:
         kept.write_plain(dest, raw)
     except OSError:
-        return (None, "Couldn't save that picture.")
-    return (dest, None)
+        return (None, "Couldn't save that picture.", False)
+    return (dest, None, True)
 
 
 def _decode_thumb_bytes(raw: bytes) -> Optional[GdkPixbuf.Pixbuf]:
+    """Decode raw bytes to a compact EXIF-oriented Pixbuf (safe on worker threads)."""
+    if not raw:
+        return None
     loader = GdkPixbuf.PixbufLoader()
+    closed = False
 
     def _on_size(ldr: GdkPixbuf.PixbufLoader, w: int, h: int) -> None:
         if w <= 0 or h <= 0:
@@ -792,44 +961,71 @@ def _decode_thumb_bytes(raw: bytes) -> Optional[GdkPixbuf.Pixbuf]:
     try:
         loader.write(raw)
         loader.close()
-        return loader.get_pixbuf()
-    except GLib.Error:
-        try:
-            loader.close()
-        except GLib.Error:
-            pass
-        return None
-
-
-def _load_or_build_thumb(pic: Picture) -> Optional[bytes]:
-    cache_path = _thumbs_dir() / _safe_cache_name(pic.id, ".jpg")
-    if cache_path.is_file():
-        try:
-            return cache_path.read_bytes()
-        except OSError:
-            pass
-
-    src_bytes: Optional[bytes] = None
-    if pic.local_path and os.path.isfile(pic.local_path):
-        try:
-            st = os.stat(pic.local_path)
-            if 0 < st.st_size <= MAX_IMAGE_BYTES:
-                src_bytes = Path(pic.local_path).read_bytes()
-        except OSError:
+        closed = True
+        pb = loader.get_pixbuf()
+        if pb is None:
             return None
-    elif pic.remote_url:
-        downloaded, _err = _download_bing_image(pic)
-        if downloaded is not None:
+        oriented = pb.apply_embedded_orientation()
+        return oriented if oriented is not None else pb
+    except GLib.Error:
+        return None
+    finally:
+        if not closed:
             try:
-                src_bytes = downloaded.read_bytes()
+                loader.close()
+            except GLib.Error:
+                pass
+
+
+def _save_thumb_cache(cache_path: Path, pb: GdkPixbuf.Pixbuf) -> None:
+    try:
+        ok, buf = pb.save_to_bufferv("jpeg", ["quality"], ["82"])
+        if ok and buf:
+            kept.write_plain(cache_path, bytes(buf))
+    except (GLib.Error, TypeError, ValueError, OSError):
+        pass
+
+
+def _build_thumb_pixbuf(pic: Picture) -> tuple[Optional[GdkPixbuf.Pixbuf], bool]:
+    """Load cached thumbnail or decode and cache one off the UI thread.
+
+    Returns ``(pixbuf_or_none, freshly_downloaded_remote)``.
+    """
+    cache_path = _thumbs_dir() / _safe_cache_name(pic.id, ".jpg")
+    src_path: Optional[Path] = (
+        Path(pic.local_path) if (pic.local_path and os.path.isfile(pic.local_path)) else None
+    )
+
+    if cache_path.is_file():
+        use_cache = True
+        if src_path is not None:
+            try:
+                use_cache = cache_path.stat().st_mtime >= src_path.stat().st_mtime
             except OSError:
-                return None
+                use_cache = False
+        if use_cache:
+            raw_cached = _read_regular_image_bytes(cache_path)
+            if raw_cached is not None:
+                pb = _decode_thumb_bytes(raw_cached)
+                if pb is not None:
+                    return (pb, False)
+
+    freshly_downloaded = False
+    src_bytes: Optional[bytes] = None
+    if src_path is not None:
+        src_bytes = _read_regular_image_bytes(src_path)
+    elif pic.remote_url:
+        downloaded, _err, freshly_downloaded = _download_bing_image(pic)
+        if downloaded is not None:
+            src_bytes = _read_regular_image_bytes(downloaded)
 
     if not src_bytes:
-        return None
+        return (None, freshly_downloaded)
 
-    # Save a compact thumbnail cache file on disk if small decode succeeds later on UI thread.
-    return src_bytes
+    pb = _decode_thumb_bytes(src_bytes)
+    if pb is not None:
+        _save_thumb_cache(cache_path, pb)
+    return (pb, freshly_downloaded)
 
 
 def _extract_wallpaper_theme(pixbuf: GdkPixbuf.Pixbuf) -> Optional[Theme]:
@@ -847,6 +1043,8 @@ def _extract_wallpaper_theme(pixbuf: GdkPixbuf.Pixbuf) -> Optional[Theme]:
         row = y * stride
         for x in range(w):
             i = row + x * n_ch
+            if n_ch >= 4 and pixels[i + 3] < 128:
+                continue
             r, g, b = pixels[i], pixels[i + 1], pixels[i + 2]
             avg_r += r
             avg_g += g
@@ -906,16 +1104,24 @@ class WallPanel(BasePanel):
         self._daily_timer: Optional[int] = None
 
         self._thumbs: dict[str, GdkPixbuf.Pixbuf] = {}  # keyed by "yours" or pic_id
+        self._card_refs: list[_CardRef] = []
+        self._grid_sig: Optional[tuple[Any, ...]] = None
         self._current: Optional[Pick] = None
         self._current_path: Optional[str] = None
+        self._yours_path: Optional[str] = None
         self._changes = _Changes()
         self._trouble: Optional[str] = None
         self._open_gen: int = 0
         self._stopped: bool = False
         self._updating_ui: bool = False
 
+        # Single sequential background thumbnail loader queue
+        self._thumb_lock = threading.Lock()
+        self._thumb_queue: deque[tuple[int, Picture]] = deque()
+        self._thumb_queued: set[tuple[int, str]] = set()
+        self._thumb_worker_active: bool = False
+
         self._theme_sig: Optional[tuple[Rgba, Rgba, Rgba, Rgba]] = None
-        self._strip_sig: Optional[tuple[Any, ...]] = None
         self._css_provider = Gtk.CssProvider()
         self._css_attached: bool = False
 
@@ -957,6 +1163,22 @@ class WallPanel(BasePanel):
             return False
         self._maybe_run_daily(self._daily)
         return True
+
+    def _is_card_active(self, pick: Pick, local_path: Optional[str]) -> bool:
+        if self._current_path:
+            if pick.is_yours() and _same_path(self._current_path, self._yours_path):
+                return True
+            if not pick.is_yours() and _same_path(self._current_path, local_path):
+                return True
+        return self._current == pick
+
+    def _clear_thumb_memory(self) -> None:
+        with self._thumb_lock:
+            self._thumb_queue.clear()
+            self._thumb_queued.clear()
+        self._thumbs.clear()
+        for ref in self._card_refs:
+            ref.pixbuf = None
 
     # --- CSS ---
 
@@ -1138,8 +1360,8 @@ class WallPanel(BasePanel):
         self._body_stack.add_named(empty_box, "empty")
 
         self._grid = Gtk.Grid()
-        self._grid.set_row_spacing(8)
-        self._grid.set_column_spacing(8)
+        self._grid.set_row_spacing(CARD_GAP_PX)
+        self._grid.set_column_spacing(CARD_GAP_PX)
         self._grid.set_row_homogeneous(True)
         self._grid.set_column_homogeneous(True)
         self._grid.set_valign(Gtk.Align.CENTER)
@@ -1150,6 +1372,9 @@ class WallPanel(BasePanel):
         self._strip_scroll.add(self._grid)
         self._strip_scroll.add_events(Gdk.EventMask.SCROLL_MASK)
         self._strip_scroll.connect("scroll-event", self._on_strip_scroll)
+        hadj = self._strip_scroll.get_hadjustment()
+        if hadj is not None:
+            hadj.connect("value-changed", self._on_strip_scroll_changed)
         self._body_stack.add_named(self._strip_scroll, "strip")
 
         self._trouble_lbl = Gtk.Label()
@@ -1180,7 +1405,6 @@ class WallPanel(BasePanel):
         self._sync_daily_cfg()
         self._trouble = None
         self._theme_sig = None
-        self._strip_sig = None
         self._apply_css()
         self._scroll_start()
         self._look_section(self._section)
@@ -1189,11 +1413,11 @@ class WallPanel(BasePanel):
     def on_close(self) -> None:
         super().on_close()
         self._open_gen += 1
-        self._thumbs.clear()
+        self._clear_thumb_memory()
 
     def on_rest(self) -> None:
         if not self._is_open:
-            self._thumbs.clear()
+            self._clear_thumb_memory()
 
     def on_event(self, event_name: str, payload: Any = None) -> None:
         if event_name == "config_changed":
@@ -1213,7 +1437,8 @@ class WallPanel(BasePanel):
         if self._daily_timer is not None:
             GLib.source_remove(self._daily_timer)
             self._daily_timer = None
-        self._thumbs.clear()
+        self._clear_thumb_memory()
+        self._card_refs.clear()
         if self._css_attached:
             screen = Gdk.Screen.get_default()
             if screen is not None:
@@ -1221,7 +1446,7 @@ class WallPanel(BasePanel):
             self._css_attached = False
         super().shutdown()
 
-    # --- Section loading & thumbnail decoding ---
+    # --- Section loading & sequential thumbnail queue ---
 
     def _look_section(self, section: Section) -> None:
         gen = self._open_gen
@@ -1232,11 +1457,14 @@ class WallPanel(BasePanel):
             shelf.looked, _now_ms(), today_num, fresh_ms
         )
 
-        # Capture current + saved original wallpaper lazily for Yours card and ring match.
-        run_background(self._probe_current_and_yours, self._on_current_probed)
+        need_yours_thumb = "yours" not in self._thumbs
+        run_background(
+            lambda need=need_yours_thumb: self._probe_current_and_yours(need),
+            lambda res, err, g=gen: self._on_current_probed(g, res, err),
+        )
 
         if not need_refresh:
-            self._load_missing_thumbs(shelf.pictures, gen)
+            self._queue_visible_thumbs()
             return
 
         shelf.looking = True
@@ -1257,115 +1485,156 @@ class WallPanel(BasePanel):
                 sh.looked = (_now_ms(), _today_num(), ok)
                 if section is self._section:
                     self._trouble = err_msg if (err_msg and not pics) else None
-                if gen == self._open_gen:
-                    self._load_missing_thumbs(sh.pictures, gen)
 
             if self._is_open and section is self._section:
-                self._strip_sig = None
                 self._refresh_ui()
+                if gen == self._open_gen:
+                    self._queue_visible_thumbs()
 
         run_background(lambda s=section: _list_section_pictures(s), _done)
 
     @staticmethod
-    def _probe_current_and_yours() -> tuple[Optional[str], Optional[str], Optional[bytes]]:
+    def _probe_current_and_yours(
+        need_yours_thumb: bool,
+    ) -> tuple[Optional[str], Optional[str], Optional[GdkPixbuf.Pixbuf]]:
         current = _read_current_desktop_wallpaper()
         yours = _load_saved_yours() or current
-        yours_bytes: Optional[bytes] = None
-        if yours and os.path.isfile(yours):
-            try:
-                st = os.stat(yours)
-                if 0 < st.st_size <= MAX_IMAGE_BYTES:
-                    yours_bytes = Path(yours).read_bytes()
-            except OSError:
-                pass
-        return (current, yours, yours_bytes)
+        yours_pb: Optional[GdkPixbuf.Pixbuf] = None
+        if need_yours_thumb and yours and os.path.isfile(yours):
+            yours_id = "yours-" + hashlib.sha256(yours.encode("utf-8")).hexdigest()[:12]
+            yours_pb, _dl = _build_thumb_pixbuf(Picture(id=yours_id, local_path=yours))
+        return (current, yours, yours_pb)
 
-    def _on_current_probed(self, result: Any, err: Optional[Exception]) -> None:
+    def _on_current_probed(self, gen: int, result: Any, err: Optional[Exception]) -> None:
         if self._stopped or err is not None or not isinstance(result, tuple):
             return
-        current, yours, yours_bytes = result
+        current, yours, yours_pb = result
         self._current_path = current
-        if yours_bytes is not None and "yours" not in self._thumbs and self._is_open:
-            pb = _decode_thumb_bytes(yours_bytes)
-            if pb is not None:
-                self._thumbs["yours"] = pb
-                # Save a tiny cached JPEG thumbnail on disk only when needed.
-                self._strip_sig = None
-        if self._current is None and current:
-            if yours and os.path.normpath(current) == os.path.normpath(yours):
-                self._current = Pick.yours()
-            else:
-                for pic in self._shelf(self._section).pictures:
-                    if pic.local_path and os.path.normpath(pic.local_path) == os.path.normpath(current):
-                        self._current = Pick.picture(pic.id)
-                        break
+        self._yours_path = yours
+        if yours_pb is not None and self._is_open and gen == self._open_gen:
+            self._thumbs["yours"] = yours_pb
         if self._is_open and self._widget is not None:
-            self._strip_sig = None
-            self._refresh_strip()
+            self._sync_card_states()
 
-    def _load_missing_thumbs(self, pictures: list[Picture], gen: int) -> None:
-        if self._stopped or gen != self._open_gen:
+    def _queue_visible_thumbs(self) -> None:
+        if self._stopped or not self._is_open or self._widget is None:
             return
-        for pic in pictures[:16]:  # Bound eager thumbnail decoding for low-RAM machines
-            if pic.id in self._thumbs:
+        shelf = self._shelf(self._section)
+        if not shelf.pictures:
+            return
+
+        gen = self._open_gen
+        hadj = self._strip_scroll.get_hadjustment()
+        col_stride = float(CARD_W_PX + CARD_GAP_PX)
+        if hadj is not None and hadj.get_page_size() > 1.0:
+            first_col = max(0, int(hadj.get_value() // col_stride) - 1)
+            last_col = int((hadj.get_value() + hadj.get_page_size()) // col_stride) + SCROLL_LOOKAHEAD_COLS
+        else:
+            first_col = 0
+            last_col = 8
+
+        lo = max(0, first_col * 2 - 1)
+        hi = min(len(shelf.pictures), (last_col + 1) * 2)
+        added = False
+        with self._thumb_lock:
+            for pic in shelf.pictures[lo:hi]:
+                if pic.id in self._thumbs:
+                    continue
+                key = (gen, pic.id)
+                if key in self._thumb_queued:
+                    continue
+                self._thumb_queued.add(key)
+                self._thumb_queue.append((gen, pic))
+                added = True
+            should_start = added and not self._thumb_worker_active
+            if should_start:
+                self._thumb_worker_active = True
+
+        if should_start:
+            run_background(self._run_thumb_worker)
+
+    def _run_thumb_worker(self) -> None:
+        while not self._stopped:
+            with self._thumb_lock:
+                if not self._thumb_queue:
+                    self._thumb_worker_active = False
+                    return
+                gen, pic = self._thumb_queue.popleft()
+                self._thumb_queued.discard((gen, pic.id))
+
+            if gen != self._open_gen:
                 continue
 
-            def _done(raw_bytes: Any, err: Optional[Exception], pid: str = pic.id) -> None:
-                if self._stopped or gen != self._open_gen:
-                    return
-                if err is not None or not isinstance(raw_bytes, bytes):
-                    return
-                pb = _decode_thumb_bytes(raw_bytes)
-                if pb is not None:
-                    self._thumbs[pid] = pb
-                    if self._is_open and self._widget is not None:
-                        self._strip_sig = None
-                        self._refresh_strip()
+            pb, freshly_downloaded = _build_thumb_pixbuf(pic)
+            if self._stopped or gen != self._open_gen:
+                continue
+            if pb is not None or freshly_downloaded:
+                GLib.idle_add(self._on_thumb_ready, gen, pic.id, pb, freshly_downloaded)
 
-            run_background(lambda p=pic: _load_or_build_thumb(p), _done)
+    def _on_thumb_ready(
+        self,
+        gen: int,
+        pic_id: str,
+        pixbuf: Optional[GdkPixbuf.Pixbuf],
+        freshly_downloaded: bool,
+    ) -> bool:
+        if freshly_downloaded:
+            self._shelf(Section.SAVED).looked = None
+        if self._stopped or not self._is_open or gen != self._open_gen:
+            return False
+        if pixbuf is not None:
+            self._thumbs[pic_id] = pixbuf
+            for ref in self._card_refs:
+                if not ref.pick.is_yours() and ref.pick.picture_id == pic_id:
+                    ref.pixbuf = pixbuf
+                    ref.canvas.queue_draw()
+        return False
 
     # --- Applying wallpapers & daily rotation ---
 
     def _start_apply(self, pick: Pick) -> None:
-        def _work() -> tuple[Optional[str], Optional[str], Optional[bytes]]:
+        def _work() -> tuple[Optional[str], Optional[str], Optional[Theme], bool]:
             _ensure_yours_saved()
+            freshly_downloaded = False
             if pick.is_yours():
                 path_str = _load_saved_yours()
                 if not path_str:
-                    return (None, "Original wallpaper isn't saved yet.", None)
+                    return (None, "Original wallpaper isn't saved yet.", None, False)
                 err = _apply_desktop_wallpaper(path_str)
                 if err:
-                    return (None, err, None)
-                raw = Path(path_str).read_bytes() if os.path.isfile(path_str) else None
-                return (path_str, None, raw)
-
-            target_pic: Optional[Picture] = None
-            for shelf in self._shelves.values():
-                for item in shelf.pictures:
-                    if item.id == pick.picture_id:
-                        target_pic = item
-                        break
-                if target_pic is not None:
-                    break
-            if target_pic is None:
-                return (None, "That picture is no longer listed.", None)
-
-            if target_pic.local_path and os.path.isfile(target_pic.local_path):
-                chosen_path = Path(target_pic.local_path)
+                    return (None, err, None, False)
+                chosen_path = Path(path_str)
             else:
-                downloaded, dl_err = _download_bing_image(target_pic)
-                if downloaded is None:
-                    return (None, dl_err or "Couldn't download picture.", None)
-                chosen_path = downloaded
+                target_pic: Optional[Picture] = None
+                for shelf in self._shelves.values():
+                    for item in shelf.pictures:
+                        if item.id == pick.picture_id:
+                            target_pic = item
+                            break
+                    if target_pic is not None:
+                        break
+                if target_pic is None:
+                    return (None, "That picture is no longer listed.", None, False)
 
-            err = _apply_desktop_wallpaper(str(chosen_path))
-            if err:
-                return (None, err, None)
-            try:
-                raw = chosen_path.read_bytes()
-            except OSError:
-                raw = None
-            return (str(chosen_path), None, raw)
+                if target_pic.local_path and os.path.isfile(target_pic.local_path):
+                    chosen_path = Path(target_pic.local_path)
+                else:
+                    downloaded, dl_err, freshly_downloaded = _download_bing_image(target_pic)
+                    if downloaded is None:
+                        return (None, dl_err or "Couldn't download picture.", None, False)
+                    chosen_path = downloaded
+
+                err = _apply_desktop_wallpaper(str(chosen_path))
+                if err:
+                    return (None, err, None, freshly_downloaded)
+
+            theme: Optional[Theme] = None
+            raw = _read_regular_image_bytes(chosen_path)
+            if raw is not None:
+                pb = _decode_thumb_bytes(raw)
+                if pb is not None:
+                    theme = _extract_wallpaper_theme(pb)
+            return (str(chosen_path), None, theme, freshly_downloaded)
 
         def _done(result: Any, err: Optional[Exception]) -> None:
             if self._stopped:
@@ -1373,59 +1642,88 @@ class WallPanel(BasePanel):
             if err is not None or not isinstance(result, tuple):
                 self._trouble = "Couldn't change desktop wallpaper."
             else:
-                applied_path, apply_err, raw_bytes = result
+                applied_path, apply_err, theme, freshly_downloaded = result
+                if freshly_downloaded:
+                    self._shelf(Section.SAVED).looked = None
                 self._trouble = apply_err
                 if apply_err is None and applied_path:
                     self._current = pick
                     self._current_path = applied_path
-                    if raw_bytes:
-                        pb = _decode_thumb_bytes(raw_bytes)
-                        if pb is not None:
-                            theme = _extract_wallpaper_theme(pb)
-                            if theme is not None and config_mod.set_wallpaper_theme(theme):
-                                emit = getattr(self.app, "emit_event", None)
-                                if callable(emit):
-                                    emit("wallpaper_colours", None)
+                    if theme is not None and config_mod.set_wallpaper_theme(theme):
+                        emit = getattr(self.app, "emit_event", None)
+                        if callable(emit):
+                            emit("wallpaper_colours", None)
 
             next_pick = self._changes.done()
             if next_pick is not None:
                 self._start_apply(next_pick)
             if self._is_open and self._widget is not None:
-                self._strip_sig = None
-                self._refresh_ui()
+                self._sync_card_states()
+                self._refresh_trouble()
 
         run_background(_work, _done)
 
     def _maybe_run_daily(self, section: Section) -> None:
         today_num = _today_num()
-        if self._daily_running or not _daily_due(self._daily_at, _now_ms(), today_num, section):
+        if (
+            self._daily_running
+            or self._changes.running is not None
+            or not _daily_due(self._daily_at, _now_ms(), today_num, section)
+        ):
             return
         self._daily_running = True
         self._daily_at = (_now_ms(), today_num, section)
 
-        def _work() -> Optional[str]:
+        def _work() -> tuple[Optional[str], Optional[str], Optional[Pick], Optional[Theme], bool]:
             pics, err = _list_section_pictures(section)
             if not pics:
-                return err or "No daily picture available."
+                return (None, err or "No daily picture available.", None, None, False)
             _ensure_yours_saved()
             chosen = pics[today_num % len(pics)] if section is not Section.FEATURED else pics[0]
+            freshly_downloaded = False
             if chosen.local_path and os.path.isfile(chosen.local_path):
                 path = Path(chosen.local_path)
             else:
-                path_opt, dl_err = _download_bing_image(chosen)
+                path_opt, dl_err, freshly_downloaded = _download_bing_image(chosen)
                 if path_opt is None:
-                    return dl_err or "Couldn't download today's picture."
+                    return (None, dl_err or "Couldn't download today's picture.", None, None, False)
                 path = path_opt
-            return _apply_desktop_wallpaper(str(path))
+            apply_err = _apply_desktop_wallpaper(str(path))
+            if apply_err:
+                return (None, apply_err, None, None, freshly_downloaded)
+            theme: Optional[Theme] = None
+            raw = _read_regular_image_bytes(path)
+            if raw is not None:
+                pb = _decode_thumb_bytes(raw)
+                if pb is not None:
+                    theme = _extract_wallpaper_theme(pb)
+            return (str(path), None, Pick.picture(chosen.id), theme, freshly_downloaded)
 
-        def _done(err_msg: Any, exc: Optional[Exception]) -> None:
+        def _done(result: Any, exc: Optional[Exception]) -> None:
             self._daily_running = False
-            if exc is not None or err_msg:
-                # Allow retrying on the next daily tick.
+            if self._stopped:
+                return
+            if exc is not None or not isinstance(result, tuple):
                 self._daily_at = None
-                if self._is_open and isinstance(err_msg, str):
+                return
+            applied_path, err_msg, pick, theme, freshly_downloaded = result
+            if freshly_downloaded:
+                self._shelf(Section.SAVED).looked = None
+            if err_msg:
+                self._daily_at = None
+                if self._is_open:
                     self._trouble = err_msg
                     self._refresh_trouble()
+                return
+            self._current_path = applied_path
+            if pick is not None:
+                self._current = pick
+            if theme is not None and config_mod.set_wallpaper_theme(theme):
+                emit = getattr(self.app, "emit_event", None)
+                if callable(emit):
+                    emit("wallpaper_colours", None)
+            if self._is_open and self._widget is not None:
+                self._sync_card_states()
 
         run_background(_work, _done)
 
@@ -1477,12 +1775,31 @@ class WallPanel(BasePanel):
         self._refresh_strip()
         self._refresh_trouble()
 
+    def _sync_card_states(self) -> None:
+        marked = self._changes.marked()
+        for ref in self._card_refs:
+            thumb_key = "yours" if ref.pick.is_yours() else ref.pick.picture_id
+            pb = self._thumbs.get(thumb_key)
+            if pb is not ref.pixbuf:
+                ref.pixbuf = pb
+                ref.canvas.queue_draw()
+
+            is_on = self._is_card_active(ref.pick, ref.local_path)
+            if is_on != ref.is_on:
+                ref.is_on = is_on
+                ref.chk_box.set_visible(is_on)
+                ref.canvas.queue_draw()
+
+            ref.scrim.set_visible(marked == ref.pick)
+
     def _refresh_strip(self) -> None:
         if self._widget is None:
             return
         shelf = self._shelf(self._section)
         if not shelf.pictures:
-            self._strip_sig = ()
+            self._grid_sig = ()
+            self._card_refs.clear()
+            _clear_children(self._grid)
             if shelf.looking:
                 self._empty_lbl.set_text("Getting today's pictures…")
                 self._retry_btn.hide()
@@ -1494,34 +1811,44 @@ class WallPanel(BasePanel):
             self._body_stack.set_visible_child_name("empty")
             return
 
+        pic_by_id = {p.id: p for p in shelf.pictures}
         cards = _build_cards(shelf.pictures)
-        marked = self._changes.marked()
         sig = (
             self._section,
-            self._current,
-            marked,
-            tuple(
-                (p.kind, p.picture_id, ("yours" if p.is_yours() else p.picture_id) in self._thumbs)
-                for p in cards
-            ),
+            tuple((p.kind, p.picture_id) for p in cards),
         )
-        if sig == self._strip_sig:
+        if sig == self._grid_sig:
+            self._sync_card_states()
             self._body_stack.set_visible_child_name("strip")
             return
-        self._strip_sig = sig
 
-        for child in self._grid.get_children():
-            self._grid.remove(child)
+        self._grid_sig = sig
+        self._card_refs.clear()
+        _clear_children(self._grid)
 
         for idx, pick in enumerate(cards):
-            card_widget = self._build_card_widget(pick, is_todays=(idx == 0 and self._section is Section.FEATURED))
-            self._grid.attach(card_widget, idx // 2, idx % 2, 1, 1)
+            pic_meta = None if pick.is_yours() else pic_by_id.get(pick.picture_id)
+            btn, ref = self._build_card_widget(
+                pick,
+                pic_meta,
+                is_todays=(idx == 0 and self._section is Section.FEATURED),
+            )
+            self._card_refs.append(ref)
+            self._grid.attach(btn, idx // 2, idx % 2, 1, 1)
 
         self._grid.show_all()
+        self._sync_card_states()
         self._body_stack.set_visible_child_name("strip")
 
-    def _build_card_widget(self, pick: Pick, *, is_todays: bool) -> Gtk.Widget:
-        is_on = self._current == pick
+    def _build_card_widget(
+        self,
+        pick: Pick,
+        pic_meta: Optional[Picture],
+        *,
+        is_todays: bool,
+    ) -> tuple[Gtk.Widget, _CardRef]:
+        local_path = pic_meta.local_path if pic_meta is not None else None
+        is_on = self._is_card_active(pick, local_path)
         is_changing = self._changes.marked() == pick
         thumb_key = "yours" if pick.is_yours() else pick.picture_id
         pixbuf = self._thumbs.get(thumb_key)
@@ -1531,13 +1858,16 @@ class WallPanel(BasePanel):
         btn.set_focus_on_click(False)
         btn.set_size_request(CARD_W_PX, CARD_H_PX)
         btn.get_style_context().add_class("pq-wall-card-btn")
+        if pick.is_yours():
+            btn.set_tooltip_text("Restore your original wallpaper")
+        elif pic_meta is not None and pic_meta.title:
+            btn.set_tooltip_text(pic_meta.title)
 
         overlay = Gtk.Overlay()
         overlay.set_size_request(CARD_W_PX, CARD_H_PX)
 
         canvas = Gtk.DrawingArea()
         canvas.set_size_request(CARD_W_PX, CARD_H_PX)
-        canvas.connect("draw", self._draw_card_canvas, pixbuf, is_on)
         overlay.add(canvas)
 
         tag_text: Optional[str] = (
@@ -1553,37 +1883,50 @@ class WallPanel(BasePanel):
             overlay.add_overlay(tag)
             overlay.set_overlay_pass_through(tag, True)
 
-        if is_on:
-            chk_box = Gtk.Box()
-            chk_box.get_style_context().add_class("pq-wall-check")
-            chk_box.set_halign(Gtk.Align.END)
-            chk_box.set_valign(Gtk.Align.START)
-            chk_box.set_margin_end(6)
-            chk_box.set_margin_top(5)
-            chk_icon = Gtk.Image.new_from_icon_name("object-select-symbolic", Gtk.IconSize.MENU)
-            chk_icon.set_pixel_size(11)
-            chk_box.pack_start(chk_icon, True, True, 0)
-            overlay.add_overlay(chk_box)
-            overlay.set_overlay_pass_through(chk_box, True)
+        chk_box = Gtk.Box()
+        chk_box.get_style_context().add_class("pq-wall-check")
+        chk_box.set_halign(Gtk.Align.END)
+        chk_box.set_valign(Gtk.Align.START)
+        chk_box.set_margin_end(6)
+        chk_box.set_margin_top(5)
+        chk_box.set_no_show_all(True)
+        chk_icon = Gtk.Image.new_from_icon_name("object-select-symbolic", Gtk.IconSize.MENU)
+        chk_icon.set_pixel_size(11)
+        chk_icon.show()
+        chk_box.pack_start(chk_icon, True, True, 0)
+        chk_box.set_visible(is_on)
+        overlay.add_overlay(chk_box)
+        overlay.set_overlay_pass_through(chk_box, True)
 
-        if is_changing:
-            scrim = Gtk.Label(label="Changing…")
-            scrim.get_style_context().add_class("pq-wall-changing")
-            scrim.set_halign(Gtk.Align.FILL)
-            scrim.set_valign(Gtk.Align.FILL)
-            overlay.add_overlay(scrim)
-            overlay.set_overlay_pass_through(scrim, True)
+        scrim = Gtk.Label(label="Changing…")
+        scrim.get_style_context().add_class("pq-wall-changing")
+        scrim.set_halign(Gtk.Align.FILL)
+        scrim.set_valign(Gtk.Align.FILL)
+        scrim.set_no_show_all(True)
+        scrim.set_visible(is_changing)
+        overlay.add_overlay(scrim)
+        overlay.set_overlay_pass_through(scrim, True)
+
+        ref = _CardRef(
+            pick=pick,
+            local_path=local_path,
+            canvas=canvas,
+            chk_box=chk_box,
+            scrim=scrim,
+            pixbuf=pixbuf,
+            is_on=is_on,
+        )
+        canvas.connect("draw", self._draw_card_canvas, ref)
 
         btn.add(overlay)
         btn.connect("clicked", self._on_card_clicked, pick)
-        return btn
+        return (btn, ref)
 
     def _draw_card_canvas(
         self,
         widget: Gtk.DrawingArea,
         cr: cairo.Context,
-        pixbuf: Optional[GdkPixbuf.Pixbuf],
-        is_on: bool,
+        ref: _CardRef,
     ) -> bool:
         aw = float(widget.get_allocated_width())
         ah = float(widget.get_allocated_height())
@@ -1591,7 +1934,8 @@ class WallPanel(BasePanel):
             return False
 
         theme = self._theme()
-        if is_on:
+        pixbuf = ref.pixbuf
+        if ref.is_on:
             _rounded_rect(cr, 0.0, 0.0, aw, ah, CARD_RADIUS_PX)
             cr.set_source_rgba(
                 theme.accent.r / 255.0,
@@ -1637,7 +1981,6 @@ class WallPanel(BasePanel):
                 0x18 / 255.0,
             )
             cr.fill()
-            # Simple mountain/frame placeholder glyph
             cx, cy = ix + iw / 2.0, iy + ih / 2.0
             cr.set_source_rgba(
                 theme.subtext.r / 255.0,
@@ -1661,28 +2004,36 @@ class WallPanel(BasePanel):
         self._section = section
         self._section_picked = True
         self._trouble = None
-        self._strip_sig = None
+        self._open_gen += 1
+        with self._thumb_lock:
+            self._thumb_queue.clear()
+            self._thumb_queued.clear()
         self._scroll_start()
         self._look_section(section)
         self._refresh_ui()
 
     def _on_card_clicked(self, _button: Gtk.Button, pick: Pick) -> None:
-        if self._changes.running is None and self._current == pick:
+        ref_path = next(
+            (r.local_path for r in self._card_refs if r.pick == pick),
+            None,
+        )
+        if self._changes.running is None and self._is_card_active(pick, ref_path):
             return
         self._trouble = None
         to_start = self._changes.click(pick)
         if to_start is not None:
             self._start_apply(to_start)
-        self._strip_sig = None
-        self._refresh_ui()
+        self._sync_card_states()
+        self._refresh_trouble()
 
-    def _on_daily_toggled(self, _switch: Gtk.Switch, active: bool) -> bool:
+    def _on_daily_toggled(self, switch: Gtk.Switch, active: bool) -> bool:
         if self._updating_ui:
             return False
         target_sec = self._section
         if _save_wallpapers_cfg(target_sec.value, active):
             self._daily = target_sec if active else None
             self._sync_daily_timer()
+            switch.set_state(active)
             if hasattr(self.app, "reload_config"):
                 self.app.reload_config()
             if active:
@@ -1690,17 +2041,27 @@ class WallPanel(BasePanel):
                 self._maybe_run_daily(target_sec)
         else:
             self._trouble = "Couldn't save wallpaper setting."
+            self._updating_ui = True
+            try:
+                old = self._daily is target_sec
+                switch.set_active(old)
+                switch.set_state(old)
+            finally:
+                self._updating_ui = False
         self._sync_header()
         self._refresh_trouble()
-        return False
+        return True
 
     def _on_retry_clicked(self, _button: Gtk.Button) -> None:
         shelf = self._shelf(self._section)
         shelf.looked = None
         self._trouble = None
-        self._strip_sig = None
         self._look_section(self._section)
         self._refresh_ui()
+
+    def _on_strip_scroll_changed(self, _adj: Gtk.Adjustment) -> None:
+        if self._is_open:
+            self._queue_visible_thumbs()
 
     def _on_strip_scroll(self, _widget: Gtk.Widget, event: Gdk.EventScroll) -> bool:
         adj = self._strip_scroll.get_hadjustment()
@@ -1721,4 +2082,3 @@ class WallPanel(BasePanel):
         limit = max(0.0, adj.get_upper() - adj.get_page_size())
         adj.set_value(max(0.0, min(limit, adj.get_value() + delta)))
         return True
- 
