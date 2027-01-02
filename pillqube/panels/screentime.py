@@ -9,9 +9,9 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
-import threading
 import time
 from typing import Any, Optional
 
@@ -44,11 +44,14 @@ MINUTE_MS = 60_000
 CLEAR_CONFIRM_MS = 4000
 TICK_MS = 5000
 FAST_TICK_MS = 500
+FLUSH_INTERVAL_MS = 60_000
+IDLE_CUTOFF_MS = 300_000  # 5 minutes without input pauses counting (requires xprintidle)
 DANGER = Rgba(0xFF, 0x6B, 0x62, 0xFF)
 ON_ACCENT_DARK = Rgba(0x10, 0x10, 0x12, 0xFF)
 ON_ACCENT_LIGHT = Rgba(0xFF, 0xFF, 0xFF, 0xFF)
 
 _EPOCH_ORDINAL = date(1970, 1, 1).toordinal()
+_ASCII_DIGITS_RE = re.compile(r"^[0-9]+$")
 
 
 def _day_num(d: date) -> int:
@@ -69,6 +72,12 @@ def _tick_ms() -> int:
 
 def _clear_confirmed(armed_ms: Optional[int], now_ms: int) -> bool:
     return armed_ms is not None and 0 <= (now_ms - armed_ms) < CLEAR_CONFIRM_MS
+
+
+def _clear_children(container: Gtk.Container) -> None:
+    for child in container.get_children():
+        container.remove(child)
+        child.destroy()
 
 
 def _on_accent(colour: Rgba) -> Rgba:
@@ -110,7 +119,7 @@ def change_text(percent: int) -> str:
 
 
 def heat_strength(ms: int, peak_ms: int) -> int:
-    part = float(ms) / float(max(1, peak_ms))
+    part = max(0.0, min(1.0, float(ms) / float(max(1, peak_ms))))
     return int(0x30 + (part ** 1.5) * (0xFF - 0x30))
 
 
@@ -137,6 +146,12 @@ def _move_month(year: int, month: int, delta: int) -> tuple[int, int]:
     return (y, m_zero + 1)
 
 
+def _cmd_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env["LC_ALL"] = "C"
+    return env
+
+
 def _detect_week_start() -> int:
     try:
         proc = subprocess.run(
@@ -144,10 +159,12 @@ def _detect_week_start() -> int:
             capture_output=True,
             text=True,
             timeout=1.0,
+            env=_cmd_env(),
             check=False,
         )
-        if proc.returncode == 0 and proc.stdout.strip().isdigit():
-            val = int(proc.stdout.strip())
+        raw = proc.stdout.strip()
+        if proc.returncode == 0 and _ASCII_DIGITS_RE.fullmatch(raw):
+            val = int(raw)
             if 1 <= val <= 7:
                 return (val - 2) % 7
     except (FileNotFoundError, subprocess.SubprocessError, OSError):
@@ -216,6 +233,8 @@ class Span:
     def can_move(self, delta: int, first_day: Optional[int], today_num: int) -> bool:
         if delta > 0:
             if self.scale is Scale.WEEK:
+                if self.day is not None:
+                    return self.day < today_num
                 return self.anchor_day < today_num
             if self.scale is Scale.MONTH:
                 y, m = self.month_tuple()
@@ -225,28 +244,41 @@ class Span:
             return y < _day_from_num(today_num).year
         if first_day is None:
             return False
+        if self.scale is Scale.WEEK and self.day is not None:
+            return self.day > first_day
         start, _ = self.chart_range()
         return start > first_day
 
     def moved(self, delta: int, today_num: int) -> Span:
+        td = _day_from_num(today_num)
         if self.scale is Scale.WEEK:
             if self.day is not None:
                 nxt = min(today_num, self.day + delta)
-                return Span(scale=Scale.WEEK, anchor_day=max(nxt, self.anchor_day if nxt <= self.anchor_day else nxt), day=nxt)
+                new_anchor = self.anchor_day
+                if nxt > new_anchor:
+                    new_anchor = nxt
+                elif nxt < new_anchor - 6:
+                    new_anchor = min(today_num, nxt + 6)
+                return Span(scale=Scale.WEEK, anchor_day=new_anchor, day=nxt)
             end = min(today_num, self.anchor_day + 7 * delta)
             return Span(scale=Scale.WEEK, anchor_day=end, day=None)
         if self.scale is Scale.MONTH:
             y, m = _move_month(*self.month_tuple(), delta)
+            if (y, m) > (td.year, td.month):
+                y, m = td.year, td.month
             return Span.of_month(y, m)
         y, _ = self.month_tuple()
-        return Span(scale=Scale.YEAR, anchor_day=_day_num(date(y + delta, 1, 1)), day=None)
+        ny = max(1970, min(td.year, y + delta))
+        return Span(scale=Scale.YEAR, anchor_day=_day_num(date(ny, 1, 1)), day=None)
 
     def passed(self, old_today: int, new_today: int) -> Span:
         if new_today != old_today and self.is_today(old_today):
             return Span.today(new_today)
         return self
 
-    def compared_ranges(self, today_num: int) -> Optional[tuple[tuple[int, int], tuple[int, int]]]:
+    def compared_ranges(
+        self, today_num: int
+    ) -> Optional[tuple[tuple[int, int], tuple[int, int]]]:
         if self.day is not None:
             return None
         start, end = self.chart_range()
@@ -259,6 +291,7 @@ class Span:
         return ((start, clamped_end), (prev_start, prev_end))
 
     def label(self, today_num: int) -> str:
+        cur_year = _day_from_num(today_num).year
         if self.day is not None:
             diff = self.day - today_num
             if diff == 0:
@@ -266,12 +299,18 @@ class Span:
             if diff == -1:
                 return "Yesterday"
             d = _day_from_num(self.day)
+            if d.year != cur_year:
+                return f"{d.day} {d.strftime('%b')} {d.year}"
             return f"{d.strftime('%a')} {d.day} {d.strftime('%b')}"
         if self.scale is Scale.WEEK:
             start, end = self.chart_range()
             if end == today_num:
                 return "Last 7 days"
             sd, ed = _day_from_num(start), _day_from_num(end)
+            if sd.year != ed.year:
+                return f"{sd.day} {sd.strftime('%b')} {sd.year} – {ed.day} {ed.strftime('%b')} {ed.year}"
+            if ed.year != cur_year:
+                return f"{sd.day} {sd.strftime('%b')} – {ed.day} {ed.strftime('%b')} {ed.year}"
             return f"{sd.day} {sd.strftime('%b')} – {ed.day} {ed.strftime('%b')}"
         if self.scale is Scale.MONTH:
             y, m = self.month_tuple()
@@ -369,15 +408,14 @@ class TimeLog:
         days: dict[int, DayLog] = {}
         if isinstance(raw, dict):
             for k, v in raw.items():
-                try:
-                    d_num = int(k)
-                except ValueError:
-                    continue
-                days[d_num] = DayLog.from_dict(v)
+                if isinstance(k, str) and _ASCII_DIGITS_RE.fullmatch(k):
+                    days[int(k)] = DayLog.from_dict(v)
         return cls(days)
 
 
-def _merge_apps(recent: TimeLog, older: Optional[TimeLog], start: int, end: int) -> list[UsedApp]:
+def _merge_apps(
+    recent: TimeLog, older: Optional[TimeLog], start: int, end: int
+) -> list[UsedApp]:
     front_map: dict[str, int] = {}
     behind_map: dict[str, int] = {}
     for source in (older, recent):
@@ -399,52 +437,103 @@ def _merge_apps(recent: TimeLog, older: Optional[TimeLog], start: int, end: int)
     return items
 
 
-# --- X11 active-window probe ---
+# --- X11 active-window & idle probes (run off the GTK main thread) ---
 
 
-def _active_x11_app_name() -> Optional[str]:
-    """Return the active X11 window's class name via ``xdotool`` (skips Pillqube itself)."""
-    if not shutil.which("xdotool"):
-        return None
+def _is_user_idle(xprintidle_bin: Optional[str]) -> bool:
+    """Return True when ``xprintidle`` reports inactivity at or above ``IDLE_CUTOFF_MS``."""
+    if not xprintidle_bin:
+        return False
+    try:
+        proc = subprocess.run(
+            [xprintidle_bin],
+            capture_output=True,
+            text=True,
+            timeout=0.4,
+            env=_cmd_env(),
+            check=False,
+        )
+        raw = proc.stdout.strip()
+        if proc.returncode == 0 and _ASCII_DIGITS_RE.fullmatch(raw):
+            return int(raw) >= IDLE_CUTOFF_MS
+    except (FileNotFoundError, subprocess.SubprocessError, OSError):
+        pass
+    return False
+
+
+def _active_x11_app_name(
+    xdotool_bin: Optional[str] = None,
+    last_wid: Optional[str] = None,
+    last_app: Optional[str] = None,
+) -> tuple[Optional[str], Optional[str]]:
+    """Return ``(wid, app_name)`` via cached ``xdotool`` (skips Pillqube itself).
+
+    Fast-paths unchanged window IDs to avoid spawning ``getwindowpid`` and
+    ``getwindowclassname`` subprocesses on every poll.
+    """
+    exe = xdotool_bin if xdotool_bin is not None else shutil.which("xdotool")
+    if not exe:
+        return (None, None)
+    env = _cmd_env()
     try:
         wid_proc = subprocess.run(
-            ["xdotool", "getactivewindow"],
+            [exe, "getactivewindow"],
             capture_output=True,
             text=True,
             timeout=0.6,
+            env=env,
             check=False,
         )
         if wid_proc.returncode != 0:
-            return None
+            return (None, None)
         wid = wid_proc.stdout.strip()
-        if not wid.isdigit():
-            return None
+        if not _ASCII_DIGITS_RE.fullmatch(wid):
+            return (None, None)
+
+        if last_wid is not None and wid == last_wid:
+            return (wid, last_app)
 
         pid_proc = subprocess.run(
-            ["xdotool", "getwindowpid", wid],
+            [exe, "getwindowpid", wid],
             capture_output=True,
             text=True,
             timeout=0.6,
+            env=env,
             check=False,
         )
         if pid_proc.returncode == 0 and pid_proc.stdout.strip() == str(os.getpid()):
-            return None
+            return (wid, None)
 
         cls_proc = subprocess.run(
-            ["xdotool", "getwindowclassname", wid],
+            [exe, "getwindowclassname", wid],
             capture_output=True,
             text=True,
             timeout=0.6,
+            env=env,
             check=False,
         )
         if cls_proc.returncode != 0:
-            return None
+            return (None, None)
         raw = cls_proc.stdout.strip()
         if not raw:
-            return None
-        return raw[0].upper() + raw[1:] if raw.islower() else raw
-    except (subprocess.SubprocessError, OSError):
-        return None
+            return (wid, None)
+        app_name = raw[0].upper() + raw[1:] if raw.islower() else raw
+        return (wid, app_name)
+    except (FileNotFoundError, subprocess.SubprocessError, OSError):
+        return (None, None)
+
+
+def _probe_active_window(
+    xdotool_bin: Optional[str],
+    xprintidle_bin: Optional[str],
+    last_wid: Optional[str],
+    last_app: Optional[str],
+) -> tuple[Optional[str], Optional[str], bool]:
+    """Return ``(wid, app_name, is_idle)`` on a background worker thread."""
+    if _is_user_idle(xprintidle_bin):
+        return (None, None, True)
+    wid, app_name = _active_x11_app_name(xdotool_bin, last_wid, last_app)
+    return (wid, app_name, False)
 
 
 def _build_icon_map() -> dict[str, Gio.Icon]:
@@ -454,14 +543,28 @@ def _build_icon_map() -> dict[str, Gio.Icon]:
             gicon = info.get_icon()
             if gicon is None:
                 continue
+            keys: list[str] = []
             name = (info.get_name() or "").strip().lower()
+            if name:
+                keys.append(name)
             exe = info.get_executable()
-            if name and name not in icons:
-                icons[name] = gicon
             if exe:
                 base = Path(exe).name.lower()
-                if base and base not in icons:
-                    icons[base] = gicon
+                if base:
+                    keys.append(base)
+            app_id = (info.get_id() or "").lower()
+            if app_id.endswith(".desktop"):
+                stem = app_id[:-8]
+                keys.append(stem)
+                if "." in stem:
+                    keys.append(stem.rsplit(".", 1)[-1])
+            if isinstance(info, Gio.DesktopAppInfo):
+                startup_cls = (info.get_string("StartupWMClass") or "").strip().lower()
+                if startup_cls:
+                    keys.append(startup_cls)
+            for key in keys:
+                if key and key not in icons:
+                    icons[key] = gicon
     except Exception:  # noqa: BLE001
         pass
     return icons
@@ -479,20 +582,38 @@ class TimePanel(BasePanel):
         super().__init__(app_ctx)
         self._recent_path = DATA_DIR / RECENT_FILENAME
         self._older_path = DATA_DIR / OLDER_FILENAME
-        self._recent = TimeLog.from_dict(kept.load(self._recent_path, dict, expected_type=dict))
+
+        self._xdotool_bin: Optional[str] = shutil.which("xdotool")
+        self._xprintidle_bin: Optional[str] = shutil.which("xprintidle")
+        self._last_wid: Optional[str] = None
+        self._last_app: Optional[str] = None
+        self._probe_inflight: bool = False
+        self._last_poll_wall_s: Optional[float] = None
+
+        self._store_locked: bool = False
+        self._recent: TimeLog = self._load_initial_recent()
         self._older: Optional[TimeLog] = None
         self._older_loaded = False
         self._older_loading = False
         self._older_seq = 0
         self._keep_days = self._configured_keep_days()
+        self._enabled = self._configured_enabled()
 
         today = _today_num()
         self._today = today
         self._span = Span.today(today)
         self._week_start = 0
+        self._week_start_loaded = False
         self._clear_armed_ms: Optional[int] = None
+        self._clear_armed_shown: Optional[bool] = None
+        self._clear_gen: int = 0
+
         self._dirty = False
-        self._polls_since_save = 0
+        self._edit_gen = 0
+        self._flush_pending = False
+        self._last_flush_ms = _tick_ms()
+        self._sealed_warned = False
+        self._saver = kept.Saver()
         self._stopped = False
 
         self._icon_map: Optional[dict[str, Gio.Icon]] = None
@@ -504,7 +625,7 @@ class TimePanel(BasePanel):
         self._css_provider = Gtk.CssProvider()
         self._css_attached = False
 
-        self._start_polling()
+        self._sync_polling()
 
     def _configured_keep_days(self) -> int:
         cfg = getattr(self.app, "config", None)
@@ -512,58 +633,288 @@ class TimePanel(BasePanel):
             return 14
         return cfg.screentime.keep.days()
 
+    def _configured_enabled(self) -> bool:
+        cfg = getattr(self.app, "config", None)
+        if cfg is None:
+            return True
+        return bool(getattr(cfg.screentime, "enabled", True))
+
     def _theme(self) -> config_mod.Theme:
         cfg = getattr(self.app, "config", None)
         return cfg.active_theme() if cfg is not None else config_mod.Theme()
 
+    # --- Storage loading / unlocking ---
+
+    def _load_initial_recent(self) -> TimeLog:
+        try:
+            raw = kept.try_load(self._recent_path, dict, expected_type=dict)
+        except kept.SealedFileError as exc:
+            logger.warning("screentime.json is sealed and locked: %s", exc)
+            self._store_locked = True
+            return TimeLog()
+        except (OSError, ValueError) as exc:
+            logger.debug("reading %s failed: %s", self._recent_path, exc)
+            if kept.is_damaged(exc):
+                try:
+                    kept.put_aside(self._recent_path)
+                except OSError:
+                    pass
+            self._store_locked = False
+            return TimeLog()
+
+        self._store_locked = False
+        return TimeLog.from_dict(raw)
+
+    def _try_unlock_recent(self) -> bool:
+        if not self._store_locked:
+            return True
+        try:
+            raw = kept.try_load(self._recent_path, dict, expected_type=dict)
+        except kept.SealedFileError:
+            return False
+        except (OSError, ValueError) as exc:
+            if kept.is_damaged(exc):
+                try:
+                    kept.put_aside(self._recent_path)
+                except OSError:
+                    pass
+            self._store_locked = False
+            return True
+
+        session_days = self._recent.days
+        loaded = TimeLog.from_dict(raw)
+        if session_days:
+            loaded.merge(session_days)
+            self._dirty = True
+            self._edit_gen += 1
+        self._recent = loaded
+        self._store_locked = False
+        self._sealed_warned = False
+        if self._dirty:
+            self._flush_logs(block=False)
+        return True
+
     # --- Background tracking & persistence ---
 
-    def _start_polling(self) -> None:
-        if self._poll_timer is None and shutil.which("xdotool"):
+    def _sync_polling(self) -> None:
+        should_run = (not self._stopped) and self._enabled and bool(self._xdotool_bin)
+        if should_run and self._poll_timer is None:
+            self._last_poll_wall_s = time.time()
             self._poll_timer = GLib.timeout_add_seconds(
                 SCREENTIME_POLL_SECONDS, self._on_poll
             )
+        elif not should_run and self._poll_timer is not None:
+            GLib.source_remove(self._poll_timer)
+            self._poll_timer = None
+            self._last_wid = None
+            self._last_app = None
 
     def _on_poll(self) -> bool:
-        if self._stopped:
+        if self._stopped or not self._enabled or not self._xdotool_bin:
             self._poll_timer = None
             return False
+        if self._probe_inflight:
+            return True
 
-        app_name = _active_x11_app_name()
-        if app_name:
-            today = _today_num()
-            self._recent.add_front(today, app_name, SCREENTIME_POLL_SECONDS * 1000)
-            self._dirty = True
-            self._polls_since_save += 1
-            if self._polls_since_save >= 6:  # Flush about every 30s
-                self._flush_logs()
-        return True
+        now_wall = time.time()
+        suspend_gap = (
+            self._last_poll_wall_s is not None
+            and (now_wall - self._last_poll_wall_s) > (SCREENTIME_POLL_SECONDS * 3)
+        )
+        self._last_poll_wall_s = now_wall
 
-    def _flush_logs(self) -> None:
-        if not self._dirty:
-            return
-        self._dirty = False
-        self._polls_since_save = 0
-        today = _today_num()
+        self._probe_inflight = True
+        clear_gen = self._clear_gen
+        xdotool_bin = self._xdotool_bin
+        xprintidle_bin = self._xprintidle_bin
+        last_wid = self._last_wid
+        last_app = self._last_app
 
-        # Move entries older than SCREENTIME_ACTIVE_DAYS into screentime-older.json
-        active_cutoff = today - SCREENTIME_ACTIVE_DAYS + 1
-        overflow = self._recent.prune_before(active_cutoff)
-        keep_cutoff = today - self._keep_days + 1
+        def _work() -> tuple[Optional[str], Optional[str], bool]:
+            return _probe_active_window(xdotool_bin, xprintidle_bin, last_wid, last_app)
+
+        def _done(result: Any, err: Optional[Exception]) -> None:
+            self._probe_inflight = False
+            if self._stopped or clear_gen != self._clear_gen:
+                return
+            if err is not None or not isinstance(result, tuple):
+                return
+            wid, app_name, is_idle = result
+            self._last_wid = wid
+            self._last_app = app_name
+            if not is_idle and not suspend_gap and app_name:
+                today = _today_num()
+                self._recent.add_front(today, app_name, SCREENTIME_POLL_SECONDS * 1000)
+                self._dirty = True
+                self._edit_gen += 1
+                if (_tick_ms() - self._last_flush_ms) >= FLUSH_INTERVAL_MS:
+                    self._flush_logs(block=False)
 
         try:
-            kept.save(self._recent_path, self._recent.to_dict())
-            if overflow:
-                older = TimeLog.from_dict(
-                    kept.load(self._older_path, dict, expected_type=dict)
-                )
-                older.merge(dict(overflow))
-                older.prune_before(keep_cutoff)
-                kept.save(self._older_path, older.to_dict())
-                if self._older_loaded:
-                    self._older = older
+            run_background(_work, _done)
+        except Exception:  # noqa: BLE001
+            self._probe_inflight = False
+        return True
+
+    def _build_save_snapshot(
+        self, today: int
+    ) -> tuple[dict[str, Any], dict[str, Any], list[int], int]:
+        active_cutoff = today - SCREENTIME_ACTIVE_DAYS + 1
+        keep_cutoff = today - self._keep_days + 1
+        active_dict: dict[str, Any] = {}
+        overflow_dict: dict[str, Any] = {}
+        overflow_days: list[int] = []
+        for d_num, d_log in sorted(self._recent.days.items()):
+            if d_num >= active_cutoff:
+                active_dict[str(d_num)] = d_log.to_dict()
+            else:
+                overflow_dict[str(d_num)] = d_log.to_dict()
+                overflow_days.append(d_num)
+        return (active_dict, overflow_dict, overflow_days, keep_cutoff)
+
+    @staticmethod
+    def _write_logs_to_disk(
+        recent_path: Path,
+        older_path: Path,
+        active_dict: dict[str, Any],
+        overflow_dict: dict[str, Any],
+        keep_cutoff: int,
+        want_older: bool,
+    ) -> tuple[Optional[TimeLog], Optional[str]]:
+        updated_older: Optional[TimeLog] = None
+        if overflow_dict:
+            try:
+                raw_older = kept.try_load(older_path, dict, expected_type=dict)
+            except kept.SealedFileError:
+                return (None, "sealed")
+            except (OSError, ValueError) as exc:
+                if kept.is_damaged(exc):
+                    try:
+                        kept.put_aside(older_path)
+                    except OSError:
+                        pass
+                raw_older = {}
+
+            older = TimeLog.from_dict(raw_older)
+            overflow_logs = {
+                int(k): DayLog.from_dict(v)
+                for k, v in overflow_dict.items()
+                if _ASCII_DIGITS_RE.fullmatch(k)
+            }
+            older.merge(overflow_logs)
+            older.prune_before(keep_cutoff)
+            use_seal_older = kept.has_sealer() or kept.is_sealed_file(older_path)
+            try:
+                kept.save(older_path, older.to_dict(), seal=use_seal_older)
+            except kept.SealedFileError:
+                return (None, "sealed")
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("screentime-older save failed: %s", exc)
+                return (None, "io")
+            if want_older:
+                updated_older = older
+
+        use_seal_recent = kept.has_sealer() or kept.is_sealed_file(recent_path)
+        try:
+            kept.save(recent_path, active_dict, seal=use_seal_recent)
+        except kept.SealedFileError:
+            return (None, "sealed")
         except Exception as exc:  # noqa: BLE001
             logger.debug("screentime save failed: %s", exc)
+            return (None, "io")
+        return (updated_older, None)
+
+    def _flush_logs(self, *, block: bool = False) -> None:
+        if self._store_locked or not self._dirty:
+            return
+        if not block and self._saver.busy():
+            self._flush_pending = True
+            return
+
+        today = _today_num()
+        active_dict, overflow_dict, overflow_days, keep_cutoff = self._build_save_snapshot(today)
+        recent_path = self._recent_path
+        older_path = self._older_path
+        want_older = self._older_loaded
+        recent_gen = self._edit_gen
+        clear_gen = self._clear_gen
+
+        if block:
+            self._saver.wait()
+            updated_older, err_kind = self._write_logs_to_disk(
+                recent_path, older_path, active_dict, overflow_dict, keep_cutoff, want_older
+            )
+            self._apply_flush_result(
+                clear_gen, recent_gen, overflow_days, updated_older, err_kind, allow_retry=False
+            )
+            return
+
+        self._flush_pending = False
+        self._last_flush_ms = _tick_ms()
+
+        def _job() -> None:
+            updated_older, err_kind = self._write_logs_to_disk(
+                recent_path, older_path, active_dict, overflow_dict, keep_cutoff, want_older
+            )
+            GLib.idle_add(
+                self._on_flush_done,
+                clear_gen,
+                recent_gen,
+                overflow_days,
+                updated_older,
+                err_kind,
+            )
+
+        try:
+            self._saver.start(_job)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("could not start screentime save thread: %s", exc)
+
+    def _on_flush_done(
+        self,
+        clear_gen: int,
+        recent_gen: int,
+        overflow_days: list[int],
+        updated_older: Optional[TimeLog],
+        err_kind: Optional[str],
+    ) -> bool:
+        self._saver.wait()
+        self._apply_flush_result(
+            clear_gen, recent_gen, overflow_days, updated_older, err_kind, allow_retry=True
+        )
+        return False
+
+    def _apply_flush_result(
+        self,
+        clear_gen: int,
+        recent_gen: int,
+        overflow_days: list[int],
+        updated_older: Optional[TimeLog],
+        err_kind: Optional[str],
+        *,
+        allow_retry: bool,
+    ) -> None:
+        if clear_gen != self._clear_gen:
+            return
+        if err_kind == "sealed":
+            if not self._sealed_warned:
+                self._sealed_warned = True
+                logger.warning("screentime save skipped (keyring locked)")
+            return
+        if err_kind is not None:
+            return
+
+        self._sealed_warned = False
+        if self._edit_gen == recent_gen:
+            self._dirty = False
+        if overflow_days:
+            for d_num in overflow_days:
+                self._recent.days.pop(d_num, None)
+        if self._older_loaded and updated_older is not None:
+            self._older = updated_older
+        if allow_retry and not self._stopped and self._flush_pending and self._dirty:
+            self._flush_pending = False
+            self._flush_logs(block=False)
 
     def _ensure_older_loaded(self) -> None:
         if self._older_loaded or self._older_loading:
@@ -573,24 +924,46 @@ class TimePanel(BasePanel):
         self._older_loading = True
         self._older_seq += 1
         seq = self._older_seq
+        clear_gen = self._clear_gen
         path = self._older_path
 
-        def _work() -> TimeLog:
-            return TimeLog.from_dict(kept.load(path, dict, expected_type=dict))
+        def _work() -> tuple[Optional[TimeLog], bool]:
+            try:
+                raw = kept.try_load(path, dict, expected_type=dict)
+            except kept.SealedFileError as exc:
+                logger.warning("screentime-older.json is sealed and locked: %s", exc)
+                return (None, True)
+            except (OSError, ValueError) as exc:
+                if kept.is_damaged(exc):
+                    try:
+                        kept.put_aside(path)
+                    except OSError:
+                        pass
+                return (TimeLog(), False)
+            return (TimeLog.from_dict(raw), False)
 
         def _done(result: Any, err: Optional[Exception]) -> None:
-            if self._stopped or seq != self._older_seq:
+            if self._stopped or seq != self._older_seq or clear_gen != self._clear_gen:
                 return
             self._older_loading = False
-            if err is None and isinstance(result, TimeLog):
-                self._older = result
-                self._older_loaded = True
+            if err is None and isinstance(result, tuple):
+                loaded_log, locked = result
+                if not locked and isinstance(loaded_log, TimeLog):
+                    self._older = loaded_log
+                    self._older_loaded = True
             self._refresh_ui()
 
         run_background(_work, _done)
 
     def _first_day(self) -> Optional[int]:
-        days = [d for d in (self._recent.first_day(), self._older.first_day() if self._older else None) if d is not None]
+        days = [
+            d
+            for d in (
+                self._recent.first_day(),
+                self._older.first_day() if self._older else None,
+            )
+            if d is not None
+        ]
         return min(days) if days else None
 
     def _total_in(self, start: int, end: int) -> int:
@@ -842,18 +1215,22 @@ class TimePanel(BasePanel):
         self._empty_box.set_valign(Gtk.Align.CENTER)
         self._empty_box.set_halign(Gtk.Align.CENTER)
         self._empty_box.set_no_show_all(True)
-        e_icon = Gtk.Image.new_from_icon_name("preferences-system-time-symbolic", Gtk.IconSize.DIALOG)
+        e_icon = Gtk.Image.new_from_icon_name(
+            "preferences-system-time-symbolic", Gtk.IconSize.DIALOG
+        )
         e_icon.set_pixel_size(28)
         e_icon.show()
-        e_title = Gtk.Label(label="Nothing counted here yet")
-        e_title.get_style_context().add_class("pq-st-empty-title")
-        e_title.show()
-        e_sub = Gtk.Label(label="Data stays locally on your PC.")
-        e_sub.get_style_context().add_class("pq-st-empty-sub")
-        e_sub.show()
+        self._empty_title = Gtk.Label(label="Nothing counted here yet")
+        self._empty_title.get_style_context().add_class("pq-st-empty-title")
+        self._empty_title.show()
+        self._empty_sub = Gtk.Label(label="Data stays locally on your PC.")
+        self._empty_sub.get_style_context().add_class("pq-st-empty-sub")
+        self._empty_sub.set_line_wrap(True)
+        self._empty_sub.set_justify(Gtk.Justification.CENTER)
+        self._empty_sub.show()
         self._empty_box.pack_start(e_icon, False, False, 2)
-        self._empty_box.pack_start(e_title, False, False, 0)
-        self._empty_box.pack_start(e_sub, False, False, 0)
+        self._empty_box.pack_start(self._empty_title, False, False, 0)
+        self._empty_box.pack_start(self._empty_sub, False, False, 0)
 
         self._apps_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self._apps_scroll = Gtk.ScrolledWindow()
@@ -870,6 +1247,7 @@ class TimePanel(BasePanel):
 
         self._apply_css()
         root.show_all()
+        self._clear_armed_shown = None
         self._sync_clear_btn()
         return root
 
@@ -877,10 +1255,16 @@ class TimePanel(BasePanel):
 
     def on_open(self) -> None:
         super().on_open()
-        self._week_start = _detect_week_start()
+        if not self._week_start_loaded:
+            self._week_start = _detect_week_start()
+            self._week_start_loaded = True
+        if self._store_locked:
+            self._try_unlock_recent()
         self._today = _today_num()
         self._span = Span.today(self._today)
         self._keep_days = self._configured_keep_days()
+        self._enabled = self._configured_enabled()
+        self._sync_polling()
         if self._icon_map is None:
             self._icon_map = _build_icon_map()
         self._theme_sig = None
@@ -894,7 +1278,7 @@ class TimePanel(BasePanel):
         super().on_close()
         self._clear_armed_ms = None
         self._stop_tick_timer()
-        self._flush_logs()
+        self._flush_logs(block=False)
         # Free older history from memory while closed.
         self._older = None
         self._older_loaded = False
@@ -904,6 +1288,8 @@ class TimePanel(BasePanel):
     def on_event(self, event_name: str, payload: Any = None) -> None:
         if event_name == "config_changed":
             self._keep_days = self._configured_keep_days()
+            self._enabled = self._configured_enabled()
+            self._sync_polling()
             self._theme_sig = None
             self._apply_css()
             if self._is_open:
@@ -915,7 +1301,7 @@ class TimePanel(BasePanel):
         if self._poll_timer is not None:
             GLib.source_remove(self._poll_timer)
             self._poll_timer = None
-        self._flush_logs()
+        self._flush_logs(block=True)
         if self._css_attached:
             screen = Gdk.Screen.get_default()
             if screen is not None:
@@ -957,17 +1343,23 @@ class TimePanel(BasePanel):
         if self._widget is None:
             return
         armed = _clear_confirmed(self._clear_armed_ms, _tick_ms())
+        if armed == self._clear_armed_shown:
+            return
+        self._clear_armed_shown = armed
         child = self._clear_btn.get_child()
         if child is not None:
             self._clear_btn.remove(child)
+            child.destroy()
         ctx = self._clear_btn.get_style_context()
         if armed:
             ctx.remove_class("pq-st-bin")
             ctx.add_class("pq-st-bin-armed")
+            self._clear_btn.set_tooltip_text("Click again to clear all history")
             self._clear_btn.add(Gtk.Label(label="Clear?"))
         else:
             ctx.remove_class("pq-st-bin-armed")
             ctx.add_class("pq-st-bin")
+            self._clear_btn.set_tooltip_text("Clear screen time history")
             icon = Gtk.Image.new_from_icon_name("user-trash-symbolic", Gtk.IconSize.MENU)
             icon.set_pixel_size(12)
             self._clear_btn.add(icon)
@@ -1039,24 +1431,37 @@ class TimePanel(BasePanel):
         apps = _merge_apps(self._recent, self._older, start, end)[:MAX_APPS_SHOWN]
         if not apps:
             self._apps_sig = ()
-            for child in self._apps_box.get_children():
-                self._apps_box.remove(child)
+            _clear_children(self._apps_box)
             self._apps_scroll.hide()
+            if self._store_locked:
+                self._empty_title.set_text("History is locked")
+                self._empty_sub.set_text("Unlock your keyring and reopen this tab to restore past days.")
+            elif not self._xdotool_bin:
+                self._empty_title.set_text("xdotool not found")
+                self._empty_sub.set_text("Install xdotool to count active X11 app time.")
+            elif not self._enabled:
+                self._empty_title.set_text("Screen time is paused")
+                self._empty_sub.set_text("Data stays locally on your PC.")
+            else:
+                self._empty_title.set_text("Nothing counted here yet")
+                self._empty_sub.set_text("Data stays locally on your PC.")
             self._empty_box.show()
             return
 
         self._empty_box.hide()
         self._apps_scroll.show()
 
-        sig = tuple((a.name, a.front // 60_000, a.behind // 60_000) for a in apps)
+        peak = float(max(1, apps[0].front))
+        sig = tuple(
+            (a.name, time_text(a.front), time_text(a.behind), round((a.front / peak) * 100))
+            for a in apps
+        )
         if sig == self._apps_sig:
             return
         self._apps_sig = sig
 
-        for child in self._apps_box.get_children():
-            self._apps_box.remove(child)
+        _clear_children(self._apps_box)
 
-        peak = float(max(1, apps[0].front))
         for item in apps:
             row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             icon_img = self._make_app_icon(item.name)
@@ -1096,11 +1501,14 @@ class TimePanel(BasePanel):
 
     def _make_app_icon(self, app_name: str) -> Gtk.Image:
         if self._icon_map is not None:
-            gicon = self._icon_map.get(app_name.lower())
-            if gicon is not None:
-                img = Gtk.Image.new_from_gicon(gicon, Gtk.IconSize.MENU)
-                img.set_pixel_size(18)
-                return img
+            low = app_name.lower()
+            candidates = (low, low.replace(" ", "-"), low.rsplit(".", 1)[-1])
+            for cand in candidates:
+                gicon = self._icon_map.get(cand)
+                if gicon is not None:
+                    img = Gtk.Image.new_from_gicon(gicon, Gtk.IconSize.MENU)
+                    img.set_pixel_size(18)
+                    return img
         img = Gtk.Image.new_from_icon_name(
             "application-x-executable-symbolic", Gtk.IconSize.MENU
         )
@@ -1152,15 +1560,34 @@ class TimePanel(BasePanel):
 
             self._rounded_rect(cr, bx, by, bar_w, bh, min(bar_w / 3.0, bh / 2.0))
             if ms == 0:
-                cr.set_source_rgba(theme.text.r / 255.0, theme.text.g / 255.0, theme.text.b / 255.0, 0x1C / 255.0)
+                cr.set_source_rgba(
+                    theme.text.r / 255.0,
+                    theme.text.g / 255.0,
+                    theme.text.b / 255.0,
+                    0x1C / 255.0,
+                )
             elif on:
-                cr.set_source_rgba(theme.accent.r / 255.0, theme.accent.g / 255.0, theme.accent.b / 255.0, 1.0)
+                cr.set_source_rgba(
+                    theme.accent.r / 255.0,
+                    theme.accent.g / 255.0,
+                    theme.accent.b / 255.0,
+                    1.0,
+                )
             else:
-                cr.set_source_rgba(theme.text.r / 255.0, theme.text.g / 255.0, theme.text.b / 255.0, 0x40 / 255.0)
+                cr.set_source_rgba(
+                    theme.text.r / 255.0,
+                    theme.text.g / 255.0,
+                    theme.text.b / 255.0,
+                    0x40 / 255.0,
+                )
             cr.fill()
 
             lbl = _day_from_num(d_num).strftime("%a")[:3]
-            cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD if on else cairo.FONT_WEIGHT_NORMAL)
+            cr.select_font_face(
+                "Sans",
+                cairo.FONT_SLANT_NORMAL,
+                cairo.FONT_WEIGHT_BOLD if on else cairo.FONT_WEIGHT_NORMAL,
+            )
             cr.set_font_size(10.0)
             ext = cr.text_extents(lbl)
             col = theme.text if on else theme.subtext
@@ -1196,26 +1623,42 @@ class TimePanel(BasePanel):
         for col in range(7):
             lbl = (dow_start + timedelta(days=col)).strftime("%a")[:2]
             ext = cr.text_extents(lbl)
-            cr.set_source_rgba(theme.subtext.r / 255.0, theme.subtext.g / 255.0, theme.subtext.b / 255.0, theme.subtext.a / 255.0)
+            cr.set_source_rgba(
+                theme.subtext.r / 255.0,
+                theme.subtext.g / 255.0,
+                theme.subtext.b / 255.0,
+                theme.subtext.a / 255.0,
+            )
             cr.move_to(col * cw + (cw - ext.x_advance) / 2.0, 10.0)
             cr.show_text(lbl)
 
-        peak = max(1, *(self._total_in(d, d) for d in range(start, end + 1)))
-        for d_num in range(start, end + 1):
-            idx = lead + (d_num - start)
+        totals = [self._total_in(d, d) for d in range(start, end + 1)]
+        peak = max(1, *totals)
+        for offset, ms in enumerate(totals):
+            d_num = start + offset
+            idx = lead + offset
             cx = (idx % 7) * cw
             cy = dow_h + 2.0 + (idx // 7) * ch
-            ms = self._total_in(d_num, d_num)
             mx, my, mw, mh = cx + 1.0, cy + 1.0, cw - 2.0, ch - 2.0
 
             self._rounded_rect(cr, mx, my, mw, mh, 4.0)
             if ms > 0:
                 alpha = heat_strength(ms, peak)
-                cr.set_source_rgba(theme.accent.r / 255.0, theme.accent.g / 255.0, theme.accent.b / 255.0, alpha / 255.0)
+                cr.set_source_rgba(
+                    theme.accent.r / 255.0,
+                    theme.accent.g / 255.0,
+                    theme.accent.b / 255.0,
+                    alpha / 255.0,
+                )
                 cr.fill()
                 ink = heat_ink(theme.accent, alpha, theme.text)
             elif d_num <= self._today:
-                cr.set_source_rgba(theme.text.r / 255.0, theme.text.g / 255.0, theme.text.b / 255.0, 0x10 / 255.0)
+                cr.set_source_rgba(
+                    theme.text.r / 255.0,
+                    theme.text.g / 255.0,
+                    theme.text.b / 255.0,
+                    0x10 / 255.0,
+                )
                 cr.fill()
                 ink = theme.subtext
             else:
@@ -1223,13 +1666,22 @@ class TimePanel(BasePanel):
 
             if self._span.day == d_num:
                 self._rounded_rect(cr, mx, my, mw, mh, 4.0)
-                cr.set_source_rgba(theme.text.r / 255.0, theme.text.g / 255.0, theme.text.b / 255.0, 1.0)
+                cr.set_source_rgba(
+                    theme.text.r / 255.0,
+                    theme.text.g / 255.0,
+                    theme.text.b / 255.0,
+                    1.0,
+                )
                 cr.set_line_width(1.4)
                 cr.stroke()
 
-            txt = str(d_num - start + 1)
+            txt = str(offset + 1)
             bold = d_num == self._today or self._span.day == d_num
-            cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD if bold else cairo.FONT_WEIGHT_NORMAL)
+            cr.select_font_face(
+                "Sans",
+                cairo.FONT_SLANT_NORMAL,
+                cairo.FONT_WEIGHT_BOLD if bold else cairo.FONT_WEIGHT_NORMAL,
+            )
             cr.set_font_size(9.5)
             ext = cr.text_extents(txt)
             cr.set_source_rgba(ink.r / 255.0, ink.g / 255.0, ink.b / 255.0, ink.a / 255.0)
@@ -1247,7 +1699,8 @@ class TimePanel(BasePanel):
         theme: config_mod.Theme,
     ) -> None:
         year, _ = self._span.month_tuple()
-        totals = [self._total_in(*_month_range(year, m)) for m in range(1, 13)]
+        month_ranges = [_month_range(year, m) for m in range(1, 13)]
+        totals = [self._total_in(r_start, r_end) for r_start, r_end in month_ranges]
         peak = max(1, *totals)
         label_h = 16.0
         room = max(8.0, h - label_h - 4.0)
@@ -1256,27 +1709,45 @@ class TimePanel(BasePanel):
 
         for idx, ms in enumerate(totals):
             m = idx + 1
+            m_start = month_ranges[idx][0]
             cx = idx * cell_w
             bh = max(3.0, (ms / float(peak)) * room)
             bx = cx + (cell_w - bar_w) / 2.0
             by = room - bh
 
-            self._rounded_rect(cr, bx, by, bar_w, bh, min(bar_w / 3.0, bh / 2.0))
-            if ms == 0:
-                cr.set_source_rgba(theme.text.r / 255.0, theme.text.g / 255.0, theme.text.b / 255.0, 0x1C / 255.0)
-            else:
-                cr.set_source_rgba(theme.accent.r / 255.0, theme.accent.g / 255.0, theme.accent.b / 255.0, 1.0)
-            cr.fill()
+            if m_start <= self._today or ms > 0:
+                self._rounded_rect(cr, bx, by, bar_w, bh, min(bar_w / 3.0, bh / 2.0))
+                if ms == 0:
+                    cr.set_source_rgba(
+                        theme.text.r / 255.0,
+                        theme.text.g / 255.0,
+                        theme.text.b / 255.0,
+                        0x1C / 255.0,
+                    )
+                else:
+                    cr.set_source_rgba(
+                        theme.accent.r / 255.0,
+                        theme.accent.g / 255.0,
+                        theme.accent.b / 255.0,
+                        1.0,
+                    )
+                cr.fill()
 
             if idx % 3 == 0:
                 lbl = date(year, m, 1).strftime("%b")
                 cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
                 cr.set_font_size(10.0)
-                cr.set_source_rgba(theme.subtext.r / 255.0, theme.subtext.g / 255.0, theme.subtext.b / 255.0, theme.subtext.a / 255.0)
+                alpha_scale = 1.0 if m_start <= self._today else 0.5
+                cr.set_source_rgba(
+                    theme.subtext.r / 255.0,
+                    theme.subtext.g / 255.0,
+                    theme.subtext.b / 255.0,
+                    (theme.subtext.a / 255.0) * alpha_scale,
+                )
                 cr.move_to(bx, h - 3.0)
                 cr.show_text(lbl)
 
-            if _month_range(year, m)[0] <= self._today:
+            if m_start <= self._today:
                 self._chart_hits.append(((cx, 0.0, cell_w, h), "month", year * 12 + (m - 1)))
 
     @staticmethod
@@ -1327,7 +1798,14 @@ class TimePanel(BasePanel):
                 if kind == "day":
                     if value == self._today and self._span.is_today(self._today):
                         return True
-                    self._span = self._span.picked(value)
+                    if self._span.day == value:
+                        self._span = Span(
+                            scale=self._span.scale,
+                            anchor_day=self._span.anchor_day,
+                            day=None,
+                        )
+                    else:
+                        self._span = self._span.picked(value)
                 elif kind == "month":
                     year, month_zero = divmod(value, 12)
                     self._span = Span.of_month(year, month_zero + 1)
@@ -1346,17 +1824,34 @@ class TimePanel(BasePanel):
             return
 
         self._clear_armed_ms = None
+        self._clear_gen += 1
         self._recent = TimeLog()
         self._older = None
         self._older_loaded = False
         self._older_loading = False
         self._older_seq += 1
+        self._store_locked = False
         self._dirty = False
-        for path in (self._recent_path, self._older_path):
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                pass
+        self._flush_pending = False
+        self._last_wid = None
+        self._last_app = None
+        self._sealed_warned = False
+
+        recent_path = self._recent_path
+        older_path = self._older_path
+
+        def _unlink_job() -> None:
+            for path in (recent_path, older_path):
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        try:
+            self._saver.start(_unlink_job)
+        except Exception:  # noqa: BLE001
+            _unlink_job()
+
         self._span = Span.today(self._today)
         self._apps_sig = None
         self._sync_clear_btn()
