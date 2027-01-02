@@ -1,13 +1,13 @@
-"""File shelf panel: path-only holding area, drag-in/drag-out, and preview grid."""
+"""File shelf panel: path-only holding area, drag-in/drag-out, preview grid, and context menu."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
+import math
 import os
 from pathlib import Path
-import threading
-import time
+import stat
 from typing import Any, Optional
 from urllib.parse import urlparse
 from urllib.request import url2pathname
@@ -87,6 +87,19 @@ _CONVERTIBLE_EXTS: frozenset[str] = frozenset(
 )
 
 
+def _clear_children(container: Gtk.Container) -> None:
+    for child in container.get_children():
+        container.remove(child)
+        child.destroy()
+
+
+def _norm_path(path: str) -> str:
+    norm = os.path.normpath(path)
+    if norm.startswith("//") and not norm.startswith("///"):
+        return norm[1:]
+    return norm
+
+
 # --- Domain model & pure helpers ---
 
 
@@ -112,23 +125,28 @@ class Item:
         path = raw.get("path")
         if not isinstance(path, str) or not path.strip() or "\x00" in path:
             return None
+        norm = _norm_path(path)
+        if not os.path.isabs(norm):
+            return None
         out = raw.get("out", False)
-        return cls(path=os.path.normpath(path), out=bool(out) if isinstance(out, bool) else False)
+        return cls(path=norm, out=bool(out) if isinstance(out, bool) else False)
 
 
 def same_path(a: str, b: str) -> bool:
     """Compare two Linux paths after normalization."""
-    return os.path.normpath(a) == os.path.normpath(b)
+    return _norm_path(a) == _norm_path(b)
 
 
 def with_items(existing: list[Item], incoming: list[str]) -> tuple[list[Item], bool]:
-    """Append unique paths up to ``MAX_ITEMS``; return ``(items, all_fit)``."""
+    """Append unique absolute paths up to ``MAX_ITEMS``; return ``(items, all_fit)``."""
     out = list(existing)
     all_fit = True
     for raw_path in incoming:
         if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
             continue
-        norm = os.path.normpath(raw_path)
+        norm = _norm_path(raw_path)
+        if not os.path.isabs(norm):
+            continue
         if any(same_path(item.path, norm) for item in out):
             continue
         if len(out) >= MAX_ITEMS:
@@ -143,10 +161,10 @@ def without_moved(
     looked: list[tuple[str, bool]],
 ) -> list[Item]:
     """Drop items flagged ``out`` that are now gone; reset ``out`` if still present."""
-    exists_map = {os.path.normpath(path): exists for path, exists in looked}
+    exists_map = {_norm_path(path): exists for path, exists in looked}
     updated: list[Item] = []
     for item in items:
-        key = os.path.normpath(item.path)
+        key = _norm_path(item.path)
         exists = exists_map.get(key)
         if item.out and exists is False:
             continue
@@ -172,8 +190,9 @@ def _uris_to_local_paths(uris: list[str]) -> list[str]:
         if parsed.scheme != "file" or parsed.netloc not in ("", "localhost"):
             continue
         raw = url2pathname(parsed.path)
-        if raw and "\x00" not in raw:
-            paths.append(os.path.normpath(raw))
+        if not raw or "\x00" in raw or not os.path.isabs(raw):
+            continue
+        paths.append(_norm_path(raw))
     return paths
 
 
@@ -240,7 +259,6 @@ def _reveal_in_file_manager(path: str) -> None:
     except GLib.Error as exc:
         logger.debug("FileManager1 ShowItems unavailable: %s", exc)
 
-    # Fallback: open the folder itself (or parent folder for a file).
     folder = Path(path) if os.path.isdir(path) else Path(path).parent
     try:
         Gio.AppInfo.launch_default_for_uri(folder.as_uri(), None)
@@ -248,56 +266,24 @@ def _reveal_in_file_manager(path: str) -> None:
         logger.debug("could not open folder for %s: %s", path, exc)
 
 
-def _inspect_paths(
-    all_paths: list[str],
-    bare_paths: list[str],
-) -> tuple[list[tuple[str, bool]], dict[str, bytes], dict[str, Gio.Icon]]:
-    """Background worker: check existence, read bounded image bytes, and guess MIME icons."""
-    looked: list[tuple[str, bool]] = []
-    exists_map: dict[str, bool] = {}
-    for path in all_paths:
-        ok = os.path.exists(path)
-        looked.append((path, ok))
-        exists_map[path] = ok
-
-    raw_images: dict[str, bytes] = {}
-    icons: dict[str, Gio.Icon] = {}
-    for path in bare_paths:
-        if not exists_map.get(path, False):
-            continue
-        p = Path(path)
-        if p.is_file() and p.suffix.lower() in _IMAGE_EXTS:
-            try:
-                st = p.stat()
-                if 0 < st.st_size <= MAX_THUMB_SOURCE_BYTES:
-                    raw_images[path] = p.read_bytes()
-                    continue
-            except OSError:
-                pass
-        try:
-            gfile = Gio.File.new_for_path(path)
-            info = gfile.query_info("standard::icon", Gio.FileQueryInfoFlags.NONE, None)
-            gicon = info.get_icon()
-            if gicon is not None:
-                icons[path] = gicon
-                continue
-        except GLib.Error:
-            pass
-        if p.is_dir():
-            icons[path] = Gio.ThemedIcon.new("folder-symbolic")
-        else:
-            ctype, _uncertain = Gio.content_type_guess(path, None)
-            if ctype:
-                icons[path] = Gio.content_type_get_icon(ctype)
-            else:
-                icons[path] = Gio.ThemedIcon.new("text-x-generic-symbolic")
-
-    return (looked, raw_images, icons)
+def _open_default(path: str) -> bool:
+    if not os.path.isabs(path) or "\x00" in path or not os.path.exists(path):
+        return False
+    try:
+        return bool(Gio.AppInfo.launch_default_for_uri(Path(path).as_uri(), None))
+    except (GLib.Error, ValueError) as exc:
+        logger.debug("could not open %s: %s", path, exc)
+        return False
 
 
-def _decode_thumbnail(raw_bytes: bytes, target_px: int = THUMB_DECODE_PX) -> Optional[GdkPixbuf.Pixbuf]:
-    """Decode raw image bytes straight into a small aspect-fit Pixbuf."""
+def _decode_thumbnail(
+    raw_bytes: bytes, target_px: int = THUMB_DECODE_PX
+) -> Optional[GdkPixbuf.Pixbuf]:
+    """Decode raw image bytes straight into a small aspect-fit, EXIF-oriented Pixbuf."""
+    if not raw_bytes:
+        return None
     loader = GdkPixbuf.PixbufLoader()
+    closed = False
 
     def _on_size_prepared(ldr: GdkPixbuf.PixbufLoader, width: int, height: int) -> None:
         if width <= 0 or height <= 0:
@@ -311,13 +297,78 @@ def _decode_thumbnail(raw_bytes: bytes, target_px: int = THUMB_DECODE_PX) -> Opt
     try:
         loader.write(raw_bytes)
         loader.close()
-        return loader.get_pixbuf()
+        closed = True
+        pb = loader.get_pixbuf()
+        if pb is None:
+            return None
+        oriented = pb.apply_embedded_orientation()
+        return oriented if oriented is not None else pb
     except GLib.Error:
+        return None
+    finally:
+        if not closed:
+            try:
+                loader.close()
+            except GLib.Error:
+                pass
+
+
+def _inspect_paths(
+    all_paths: list[str],
+    bare_paths: list[str],
+) -> tuple[list[tuple[str, bool]], dict[str, GdkPixbuf.Pixbuf], dict[str, Gio.Icon]]:
+    """Background worker: check existence, decode bounded image thumbnails, and lookup icons."""
+    looked: list[tuple[str, bool]] = []
+    exists_map: dict[str, bool] = {}
+    for path in all_paths:
+        ok = os.path.exists(path)
+        looked.append((path, ok))
+        exists_map[path] = ok
+
+    thumbs: dict[str, GdkPixbuf.Pixbuf] = {}
+    icons: dict[str, Gio.Icon] = {}
+    for path in bare_paths:
+        if not exists_map.get(path, False):
+            continue
+        p = Path(path)
         try:
-            loader.close()
+            st = p.stat()
+        except OSError:
+            continue
+
+        is_reg = stat.S_ISREG(st.st_mode)
+        if is_reg and p.suffix.lower() in _IMAGE_EXTS and 0 < st.st_size <= MAX_THUMB_SOURCE_BYTES:
+            try:
+                with p.open("rb") as handle:
+                    raw = handle.read(MAX_THUMB_SOURCE_BYTES + 1)
+                if len(raw) <= MAX_THUMB_SOURCE_BYTES:
+                    pb = _decode_thumbnail(raw, THUMB_DECODE_PX)
+                    if pb is not None:
+                        thumbs[path] = pb
+                        continue
+            except OSError:
+                pass
+
+        try:
+            gfile = Gio.File.new_for_path(path)
+            info = gfile.query_info("standard::icon", Gio.FileQueryInfoFlags.NONE, None)
+            gicon = info.get_icon()
+            if gicon is not None:
+                icons[path] = gicon
+                continue
         except GLib.Error:
             pass
-        return None
+
+        if stat.S_ISDIR(st.st_mode):
+            icons[path] = Gio.ThemedIcon.new("folder-symbolic")
+        else:
+            ctype, _uncertain = Gio.content_type_guess(path, None)
+            if ctype:
+                icons[path] = Gio.content_type_get_icon(ctype)
+            else:
+                icons[path] = Gio.ThemedIcon.new("text-x-generic-symbolic")
+
+    return (looked, thumbs, icons)
 
 
 def _rounded_rect(
@@ -328,8 +379,6 @@ def _rounded_rect(
     h: float,
     radius: float,
 ) -> None:
-    import math
-
     if w <= 0 or h <= 0:
         return
     r = max(0.0, min(radius, w / 2.0, h / 2.0))
@@ -354,11 +403,14 @@ class ShelfPanel(BasePanel):
         self._items: list[Item] = []
         self._moves: bool = False
         self._file: Optional[Path] = None
+        self._loaded: bool = False
+        self._store_locked: bool = False
         self._gone: set[str] = set()
         self._thumbs: dict[str, GdkPixbuf.Pixbuf] = {}
         self._icons: dict[str, Gio.Icon] = {}
         self._trouble: Optional[str] = None
         self._stopped: bool = False
+        self._menu_open: bool = False
 
         # Drag state
         self._drag_over: bool = False
@@ -367,6 +419,8 @@ class ShelfPanel(BasePanel):
         self._drop_to_tools: bool = False
         self._dragging_out: bool = False
         self._drag_out_paths: list[str] = []
+        self._drag_all_moves: Optional[bool] = None
+        self._pressed_path: Optional[str] = None
         self._press_dragged: bool = False
         self._drag_leave_timer: Optional[int] = None
         self._look_timer: Optional[int] = None
@@ -546,12 +600,12 @@ class ShelfPanel(BasePanel):
         self._root_stack = Gtk.Stack()
         self._root_stack.set_transition_type(Gtk.StackTransitionType.NONE)
 
-        # 1. Empty state
+        # 1. Empty / locked state
         empty_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         empty_card.get_style_context().add_class("pq-shelf-empty")
         empty_card.set_valign(Gtk.Align.FILL)
         empty_card.set_halign(Gtk.Align.FILL)
-        empty_inner = self._build_sign(
+        empty_inner, self._empty_title, self._empty_sub = self._build_sign(
             "folder-download-symbolic",
             "Drop files here",
             "Then go to another folder or app and drag them out again",
@@ -587,8 +641,12 @@ class ShelfPanel(BasePanel):
         self._drag_all_box = Gtk.EventBox()
         self._drag_all_box.set_visible_window(True)
         self._drag_all_box.get_style_context().add_class("pq-shelf-pill")
+        self._drag_all_box.set_tooltip_text("Hold and drag all shelf items into another app")
         self._drag_all_box.add_events(
-            Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK
+            Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
+            | Gdk.EventMask.ENTER_NOTIFY_MASK
+            | Gdk.EventMask.LEAVE_NOTIFY_MASK
         )
         self._drag_all_box.set_no_show_all(True)
         drag_all_inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
@@ -637,44 +695,63 @@ class ShelfPanel(BasePanel):
         filled_vbox.pack_start(self._tiles_scroll, True, True, 0)
         self._root_stack.add_named(filled_vbox, "filled")
 
-        # 3. Drop zones overlay (Keep / optional Convert split)
-        zones_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        # 3. Drop zones stack: full Keep zone, or exact 60/40 Keep/Convert grid
+        self._zones_stack = Gtk.Stack()
+        self._zones_stack.set_transition_type(Gtk.StackTransitionType.NONE)
+
+        keep_only = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        keep_only.get_style_context().add_class("pq-shelf-zone")
+        keep_only.get_style_context().add_class("pq-shelf-zone-on")
+        ko_sign, _ko_t, _ko_d = self._build_sign(
+            "folder-download-symbolic",
+            "Keep on the shelf",
+            "To drag out again anywhere",
+        )
+        keep_only.pack_start(ko_sign, True, True, 0)
+        self._zones_stack.add_named(keep_only, "keep")
+
+        zones_split = Gtk.Grid()
+        zones_split.set_column_homogeneous(True)
+        zones_split.set_column_spacing(6)
         self._keep_zone = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self._keep_zone.get_style_context().add_class("pq-shelf-zone")
         self._keep_zone.set_hexpand(True)
-        self._keep_zone.pack_start(
-            self._build_sign(
-                "folder-download-symbolic",
-                "Keep on the shelf",
-                "To drag out again anywhere",
-            ),
-            True,
-            True,
-            0,
+        self._keep_zone.set_vexpand(True)
+        kz_sign, _kz_t, _kz_d = self._build_sign(
+            "folder-download-symbolic",
+            "Keep on the shelf",
+            "To drag out again anywhere",
         )
+        self._keep_zone.pack_start(kz_sign, True, True, 0)
+
         self._convert_zone = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self._convert_zone.get_style_context().add_class("pq-shelf-zone")
         self._convert_zone.set_hexpand(True)
-        self._convert_zone.set_no_show_all(True)
-        conv_sign = self._build_sign(
+        self._convert_zone.set_vexpand(True)
+        cv_sign, _cv_t, _cv_d = self._build_sign(
             "emblem-synchronizing-symbolic",
             "Convert",
             "Into another format",
         )
-        conv_sign.show_all()
-        self._convert_zone.pack_start(conv_sign, True, True, 0)
-        zones_row.pack_start(self._keep_zone, True, True, 0)
-        zones_row.pack_start(self._convert_zone, True, True, 0)
-        self._root_stack.add_named(zones_row, "zones")
+        self._convert_zone.pack_start(cv_sign, True, True, 0)
+
+        zones_split.attach(self._keep_zone, 0, 0, 3, 1)
+        zones_split.attach(self._convert_zone, 3, 0, 2, 1)
+        self._zones_stack.add_named(zones_split, "split")
+
+        self._root_stack.add_named(self._zones_stack, "zones")
 
         self._drop_host.add(self._root_stack)
         self._apply_css()
         self._drop_host.show_all()
+        self._drag_all_moves = self._moves
         self._sync_drag_source(self._drag_all_box)
         self._refresh_ui()
         return self._drop_host
 
-    def _build_sign(self, icon_name: str, title: str, detail: str) -> Gtk.Widget:
+    def _build_sign(
+        self, icon_name: str, title: str, detail: str
+    ) -> tuple[Gtk.Widget, Gtk.Label, Gtk.Label]:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         box.set_valign(Gtk.Align.CENTER)
         box.set_halign(Gtk.Align.CENTER)
@@ -691,13 +768,14 @@ class ShelfPanel(BasePanel):
         box.pack_start(img, False, False, 2)
         box.pack_start(t_lbl, False, False, 0)
         box.pack_start(d_lbl, False, False, 0)
-        return box
+        return (box, t_lbl, d_lbl)
 
     # --- Panel lifecycle ---
 
     def on_open(self) -> None:
         super().on_open()
-        self._ensure_loaded()
+        if not self._loaded or self._store_locked:
+            self._ensure_loaded()
         self._theme_sig = None
         self._apply_css()
         self._tiles_sig = None
@@ -709,6 +787,7 @@ class ShelfPanel(BasePanel):
         self._drag_over = False
         self._hover_tools = False
         self._trouble = None
+        self._pressed_path = None
         self._cancel_drag_leave_timer()
         if self._widget is not None:
             adj = self._tiles_scroll.get_vadjustment()
@@ -723,12 +802,15 @@ class ShelfPanel(BasePanel):
         if event_name == "config_changed":
             self._theme_sig = None
             self._apply_css()
+            if self._is_open and self._widget is not None and self._drag_over:
+                self._refresh_ui()
         elif event_name == "shelf_files" and isinstance(payload, list):
-            self._ensure_loaded()
+            if not self._loaded or self._store_locked:
+                self._ensure_loaded()
             self._take([str(p) for p in payload])
 
     def holds_open(self) -> bool:
-        return self._dragging_out or self._drag_over
+        return self._dragging_out or self._drag_over or self._menu_open
 
     def shutdown(self) -> None:
         self._stopped = True
@@ -746,22 +828,61 @@ class ShelfPanel(BasePanel):
     # --- Persistence & state ---
 
     def _ensure_loaded(self) -> None:
-        if self._file is not None:
-            return
         path = DATA_DIR / SHELF_FILENAME
-        raw = kept.load(path, dict, expected_type=dict)
-        self._items, self._moves = _parse_shelf_data(raw)
         self._file = path
+        try:
+            raw = kept.try_load(path, dict, expected_type=dict)
+        except kept.SealedFileError as exc:
+            logger.warning("shelf.json is sealed and locked: %s", exc)
+            self._store_locked = True
+            self._loaded = False
+            self._trouble = "Shelf is locked — unlock your keyring"
+            return
+        except (OSError, ValueError) as exc:
+            logger.debug("reading %s failed: %s", path, exc)
+            if kept.is_damaged(exc):
+                try:
+                    kept.put_aside(path)
+                except OSError:
+                    pass
+            self._store_locked = False
+            self._loaded = True
+            self._items = []
+            self._moves = False
+            return
+
+        session_items = list(self._items)
+        loaded_items, moves = _parse_shelf_data(raw)
+        if session_items:
+            merged, _all_fit = with_items(loaded_items, [it.path for it in session_items])
+            self._items = merged
+            self._store_locked = False
+            self._loaded = True
+            self._moves = moves
+            self._trouble = None
+            self._save()
+            return
+
+        self._items = loaded_items
+        self._moves = moves
+        self._store_locked = False
+        self._loaded = True
+        if self._trouble == "Shelf is locked — unlock your keyring":
+            self._trouble = None
 
     def _save(self) -> None:
-        if self._file is None:
+        if self._file is None or self._store_locked:
             return
         payload = {
             "items": [item.to_dict() for item in self._items],
             "moves": bool(self._moves),
         }
+        use_seal = kept.has_sealer() or kept.is_sealed_file(self._file)
         try:
-            kept.save(self._file, payload)
+            kept.save(self._file, payload, seal=use_seal)
+        except kept.SealedFileError as exc:
+            logger.warning("shelf save skipped (keyring locked): %s", exc)
+            self._trouble = "Keyring locked — not saved"
         except Exception as exc:  # noqa: BLE001
             logger.debug("keeping shelf failed: %s", exc)
 
@@ -778,8 +899,11 @@ class ShelfPanel(BasePanel):
 
     def _take(self, files: list[str]) -> None:
         updated, all_fit = with_items(self._items, files)
-        self._trouble = None if all_fit else "The shelf is full"
-        incoming_set = {os.path.normpath(p) for p in files}
+        if self._store_locked:
+            self._trouble = "Shelf is locked — kept for this session"
+        else:
+            self._trouble = None if all_fit else "The shelf is full"
+        incoming_set = {_norm_path(p) for p in files}
         self._gone -= incoming_set
         self._set_items(updated)
         self._refresh_ui()
@@ -816,13 +940,15 @@ class ShelfPanel(BasePanel):
         def _done(result: Any, err: Optional[Exception]) -> None:
             if self._stopped or err is not None or seq != self._look_seq:
                 return
-            looked, raw_images, icons = result
-            self._gone = {path for path, exists in looked if not exists}
-            for path, raw_bytes in raw_images.items():
-                pb = _decode_thumbnail(raw_bytes, THUMB_DECODE_PX)
-                if pb is not None:
+            looked, thumbs, icons = result
+            valid = {item.path for item in self._items}
+            self._gone = {path for path, exists in looked if not exists and path in valid}
+            for path, pb in thumbs.items():
+                if path in valid:
                     self._thumbs[path] = pb
-            self._icons.update(icons)
+            for path, gicon in icons.items():
+                if path in valid:
+                    self._icons[path] = gicon
             self._set_items(without_moved(self._items, looked))
             self._tiles_sig = None
             if self._is_open and self._widget is not None:
@@ -843,19 +969,30 @@ class ShelfPanel(BasePanel):
 
         if self._drag_over:
             show_convert = self._tools_enabled()
-            self._convert_zone.set_visible(show_convert)
-            keep_ctx = self._keep_zone.get_style_context()
-            conv_ctx = self._convert_zone.get_style_context()
-            if show_convert and self._hover_tools:
-                keep_ctx.remove_class("pq-shelf-zone-on")
-                conv_ctx.add_class("pq-shelf-zone-on")
+            if show_convert:
+                self._zones_stack.set_visible_child_name("split")
+                keep_ctx = self._keep_zone.get_style_context()
+                conv_ctx = self._convert_zone.get_style_context()
+                if self._hover_tools:
+                    keep_ctx.remove_class("pq-shelf-zone-on")
+                    conv_ctx.add_class("pq-shelf-zone-on")
+                else:
+                    keep_ctx.add_class("pq-shelf-zone-on")
+                    conv_ctx.remove_class("pq-shelf-zone-on")
             else:
-                keep_ctx.add_class("pq-shelf-zone-on")
-                conv_ctx.remove_class("pq-shelf-zone-on")
+                self._zones_stack.set_visible_child_name("keep")
             self._root_stack.set_visible_child_name("zones")
             return
 
         if not self._items:
+            if self._store_locked:
+                self._empty_title.set_text("Shelf is locked")
+                self._empty_sub.set_text("Unlock your keyring and reopen this tab to restore it")
+            else:
+                self._empty_title.set_text("Drop files here")
+                self._empty_sub.set_text(
+                    "Then go to another folder or app and drag them out again"
+                )
             self._root_stack.set_visible_child_name("empty")
             return
 
@@ -864,7 +1001,9 @@ class ShelfPanel(BasePanel):
             self._trouble if self._trouble else f"{len(self._items)} on the shelf"
         )
         self._drag_all_box.set_visible(len(self._items) > 1)
-        self._sync_drag_source(self._drag_all_box)
+        if self._drag_all_moves != self._moves:
+            self._drag_all_moves = self._moves
+            self._sync_drag_source(self._drag_all_box)
 
         copy_ctx = self._copy_btn.get_style_context()
         move_ctx = self._move_btn.get_style_context()
@@ -891,9 +1030,7 @@ class ShelfPanel(BasePanel):
             return
         self._tiles_sig = sig
 
-        for child in self._tiles_box.get_children():
-            self._tiles_box.remove(child)
-
+        _clear_children(self._tiles_box)
         for item in self._items:
             self._tiles_box.add(self._build_tile(item))
         for child in self._tiles_box.get_children():
@@ -909,7 +1046,10 @@ class ShelfPanel(BasePanel):
         tile_evt = Gtk.EventBox()
         tile_evt.set_visible_window(True)
         tile_evt.add_events(
-            Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK
+            Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
+            | Gdk.EventMask.ENTER_NOTIFY_MASK
+            | Gdk.EventMask.LEAVE_NOTIFY_MASK
         )
         tile_evt.get_style_context().add_class(
             "pq-shelf-tile-gone" if gone else "pq-shelf-tile"
@@ -922,7 +1062,7 @@ class ShelfPanel(BasePanel):
             tile_evt.connect("drag-data-get", self._on_drag_data_get)
             tile_evt.connect("drag-data-delete", self._on_drag_data_delete)
             tile_evt.connect("drag-end", self._on_drag_end)
-        tile_evt.connect("button-press-event", self._on_tile_press)
+        tile_evt.connect("button-press-event", self._on_tile_press, item)
         tile_evt.connect("button-release-event", self._on_tile_release, item.path)
 
         col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
@@ -1009,6 +1149,61 @@ class ShelfPanel(BasePanel):
         cr.restore()
         return False
 
+    # --- Context menu & Quick Preview ---
+
+    def _open_preview(self, path: str) -> None:
+        siblings = [item.path for item in self._items if item.path not in self._gone]
+        try:
+            from pillqube.preview import preview_file
+
+            preview_file(path, siblings=siblings, theme=self._theme())
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("could not open preview for %s: %s", path, exc)
+
+    def _copy_path(self, path: str) -> None:
+        clip = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        if clip is not None:
+            clip.set_text(path, -1)
+            clip.store()
+
+    def _show_tile_menu(self, event: Gdk.EventButton, item: Item) -> None:
+        gone = item.path in self._gone
+        menu = Gtk.Menu()
+
+        if not gone:
+            prv_item = Gtk.MenuItem(label="Quick Preview")
+            prv_item.connect("activate", lambda _w, p=item.path: self._open_preview(p))
+            menu.append(prv_item)
+
+            open_item = Gtk.MenuItem(label="Open")
+            open_item.connect(
+                "activate",
+                lambda _w, p=item.path: run_background(lambda target=p: _open_default(target)),
+            )
+            menu.append(open_item)
+
+            reveal_item = Gtk.MenuItem(label="Show in folder")
+            reveal_item.connect(
+                "activate",
+                lambda _w, p=item.path: run_background(lambda target=p: _reveal_in_file_manager(target)),
+            )
+            menu.append(reveal_item)
+
+        copy_item = Gtk.MenuItem(label="Copy path")
+        copy_item.connect("activate", lambda _w, p=item.path: self._copy_path(p))
+        menu.append(copy_item)
+
+        menu.append(Gtk.SeparatorMenuItem())
+
+        rm_item = Gtk.MenuItem(label="Remove from shelf")
+        rm_item.connect("activate", lambda _w, p=item.path: self._on_remove_clicked(None, p))
+        menu.append(rm_item)
+
+        self._menu_open = True
+        menu.connect("deactivate", lambda _m: setattr(self, "_menu_open", False))
+        menu.show_all()
+        menu.popup_at_pointer(event)
+
     # --- Header & tile callbacks ---
 
     def _on_set_moves(self, _button: Gtk.Button, moves: bool) -> None:
@@ -1025,14 +1220,22 @@ class ShelfPanel(BasePanel):
         self._set_items([])
         self._refresh_ui()
 
-    def _on_remove_clicked(self, _button: Gtk.Button, path: str) -> None:
+    def _on_remove_clicked(self, _button: Any, path: str) -> None:
         self._trouble = None
         updated = [item for item in self._items if not same_path(item.path, path)]
         self._set_items(updated)
         self._refresh_ui()
 
-    def _on_tile_press(self, _widget: Gtk.Widget, _event: Gdk.EventButton) -> bool:
-        self._press_dragged = False
+    def _on_tile_press(
+        self, _widget: Gtk.Widget, event: Gdk.EventButton, item: Item
+    ) -> bool:
+        if event.button == 3:
+            self._pressed_path = None
+            self._show_tile_menu(event, item)
+            return True
+        if event.button == 1:
+            self._pressed_path = item.path
+            self._press_dragged = False
         return False
 
     def _on_tile_release(
@@ -1041,7 +1244,9 @@ class ShelfPanel(BasePanel):
         event: Gdk.EventButton,
         path: str,
     ) -> bool:
-        if event.button != 1 or self._press_dragged:
+        pressed = self._pressed_path
+        self._pressed_path = None
+        if event.button != 1 or self._press_dragged or pressed != path:
             return False
         if path in self._gone:
             return True
@@ -1067,6 +1272,7 @@ class ShelfPanel(BasePanel):
         path: str,
     ) -> None:
         self._press_dragged = True
+        self._pressed_path = None
         self._dragging_out = True
         self._trouble = None
         self._drag_out_paths = [] if path in self._gone else [path]
@@ -1087,7 +1293,8 @@ class ShelfPanel(BasePanel):
         _info: int,
         _time: int,
     ) -> None:
-        uris = _paths_to_uris(self._drag_out_paths)
+        live_paths = [p for p in self._drag_out_paths if os.path.exists(p)]
+        uris = _paths_to_uris(live_paths)
         if uris:
             selection.set_uris(uris)
 
@@ -1095,8 +1302,8 @@ class ShelfPanel(BasePanel):
         # Target reported a move; only drop our path entries (never delete files ourselves).
         if not self._moves or not self._drag_out_paths:
             return
-        moved_set = {os.path.normpath(p) for p in self._drag_out_paths}
-        updated = [item for item in self._items if os.path.normpath(item.path) not in moved_set]
+        moved_set = {_norm_path(p) for p in self._drag_out_paths}
+        updated = [item for item in self._items if _norm_path(item.path) not in moved_set]
         self._set_items(updated)
         self._drag_out_paths = []
         self._refresh_ui()
@@ -1109,10 +1316,9 @@ class ShelfPanel(BasePanel):
             return
         selected = ctx.get_selected_action()
         if selected == Gdk.DragAction.MOVE:
-            # Mark as pending move and re-verify on disk in case the target acts asynchronously.
-            moved_set = {os.path.normpath(p) for p in paths}
+            moved_set = {_norm_path(p) for p in paths}
             updated = [
-                Item(path=item.path, out=item.out or (os.path.normpath(item.path) in moved_set))
+                Item(path=item.path, out=item.out or (_norm_path(item.path) in moved_set))
                 for item in self._items
             ]
             self._set_items(updated)
@@ -1232,5 +1438,6 @@ class ShelfPanel(BasePanel):
             self._refresh_ui()
             return
 
-        self._ensure_loaded()
+        if not self._loaded or self._store_locked:
+            self._ensure_loaded()
         self._take(paths)
