@@ -75,8 +75,11 @@ _PROTECTED_NAMES: frozenset[str] = frozenset(
         "cinnamon",
         "cinnamon-session",
         "cinnamon-session-binary",
+        "cinnamon-screensaver",
+        "cinnamon-killer-daemon",
         "gnome-shell",
         "gnome-session-binary",
+        "gnome-keyring-daemon",
         "mate-session",
         "xfce4-session",
         "muffin",
@@ -85,6 +88,7 @@ _PROTECTED_NAMES: frozenset[str] = frozenset(
         "xfwm4",
         "kwin_x11",
         "kwin_wayland",
+        "nemo-desktop",
         "dbus-daemon",
         "dbus-broker",
         "pulseaudio",
@@ -102,8 +106,18 @@ _PROTECTED_NAMES: frozenset[str] = frozenset(
         "systemd-logind",
         "systemd-udevd",
         "udevd",
+        "at-spi-bus-launcher",
+        "at-spi2-registryd",
+        "gvfsd",
+        "gvfsd-fuse",
+        "dconf-service",
+        "ibus-daemon",
+        "xdg-desktop-portal",
+        "xdg-permission-store",
+        "flatpak-session-helper",
     )
 )
+_PROTECTED_PREFIXES: tuple[str, ...] = ("csd-", "systemd-")
 
 _FRIENDLY_NAMES: dict[str, str] = {
     "firefox": "Firefox",
@@ -159,12 +173,34 @@ _SYSTEM_MONITORS: tuple[str, ...] = (
     "lxtask",
 )
 
-_SKIP_HELPERS: frozenset[str] = frozenset(("sh", "dash", "env"))
+_SKIP_HELPERS: frozenset[str] = frozenset(("sh", "dash", "env", "python", "python3"))
 _PROC_CT_EPSILON = 0.5
+_NUM_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
 
 
 def _now_ms() -> int:
     return time.monotonic_ns() // 1_000_000
+
+
+def _cmd_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env["LC_ALL"] = "C"
+    return env
+
+
+def _clear_children(container: Gtk.Container) -> None:
+    for child in container.get_children():
+        container.remove(child)
+        child.destroy()
+
+
+def _is_protected_name(name_low: str, exe_low: str = "") -> bool:
+    for candidate in (name_low, exe_low):
+        if not candidate:
+            continue
+        if candidate in _PROTECTED_NAMES or candidate.startswith(_PROTECTED_PREFIXES):
+            return True
+    return False
 
 
 # --- Formatting & pure history helpers ---
@@ -282,6 +318,38 @@ def _friendly_app_name(exe_name: str, fallback: str) -> str:
     return cleaned
 
 
+def _verify_killable_proc(proc_id: ProcId, my_pid: int, my_uid: int) -> bool:
+    if psutil is None or proc_id.pid <= 1 or proc_id.pid == my_pid:
+        return False
+    try:
+        proc = psutil.Process(proc_id.pid)
+        with proc.oneshot():
+            if abs(proc.create_time() - proc_id.create_time) > _PROC_CT_EPSILON:
+                return False
+            if proc.status() == psutil.STATUS_ZOMBIE:
+                return False
+            if proc.ppid() == 2:
+                return False
+            if proc.uids().real != my_uid:
+                return False
+            name_low = (proc.name() or "").lower()
+            try:
+                exe_low = Path(proc.exe() or "").name.lower()
+            except (psutil.AccessDenied, psutil.NoSuchProcess, OSError):
+                exe_low = ""
+            if _is_protected_name(name_low, exe_low):
+                return False
+            return proc.is_running()
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+        return False
+
+
+def _filter_killable_procs(procs: tuple[ProcId, ...]) -> tuple[ProcId, ...]:
+    my_pid = os.getpid()
+    my_uid = os.getuid()
+    return tuple(p for p in procs if _verify_killable_proc(p, my_pid, my_uid))
+
+
 def _same_proc_alive(proc_id: ProcId) -> bool:
     if psutil is None or proc_id.pid <= 1:
         return False
@@ -308,22 +376,12 @@ def _signal_procs(procs: tuple[ProcId, ...], sig: int) -> int:
     my_uid = os.getuid()
     sent = 0
     for proc_id in procs:
-        if proc_id.pid <= 1 or proc_id.pid == my_pid:
+        if not _verify_killable_proc(proc_id, my_pid, my_uid):
             continue
         try:
-            proc = psutil.Process(proc_id.pid)
-            if abs(proc.create_time() - proc_id.create_time) > _PROC_CT_EPSILON:
-                continue
-            if proc.uids().real != my_uid:
-                continue
-            name_low = (proc.name() or "").lower()
-            if name_low in _PROTECTED_NAMES:
-                continue
-            if proc.status() == psutil.STATUS_ZOMBIE:
-                continue
             os.kill(proc_id.pid, sig)
             sent += 1
-        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, ProcessLookupError, PermissionError, OSError):
+        except (ProcessLookupError, PermissionError, OSError):
             continue
     return sent
 
@@ -348,7 +406,7 @@ def _open_system_monitor() -> None:
 
 
 def _build_desktop_icon_map() -> dict[str, str]:
-    """Map executable basenames to serialized Gio.Icon strings once per session."""
+    """Map executable/desktop names to serialized Gio.Icon strings once per session."""
     icon_map: dict[str, str] = {}
     try:
         all_apps = Gio.AppInfo.get_all()
@@ -366,18 +424,35 @@ def _build_desktop_icon_map() -> dict[str, str]:
         if not icon_str:
             continue
 
+        keys: list[str] = []
         exe = info.get_executable()
         if exe:
             base = Path(exe).name.lower()
-            if base and base not in _SKIP_HELPERS and base not in icon_map:
-                icon_map[base] = icon_str
+            if base and base not in _SKIP_HELPERS:
+                keys.append(base)
 
         cmd = info.get_commandline() or ""
         tokens = cmd.split()
         if tokens:
             first = Path(tokens[0].strip('"')).name.lower()
-            if first and first not in _SKIP_HELPERS and first not in icon_map:
-                icon_map[first] = icon_str
+            if first and first not in _SKIP_HELPERS:
+                keys.append(first)
+
+        app_id = (info.get_id() or "").lower()
+        if app_id.endswith(".desktop"):
+            stem = app_id[:-8]
+            keys.append(stem)
+            if "." in stem:
+                keys.append(stem.rsplit(".", 1)[-1])
+
+        if isinstance(info, Gio.DesktopAppInfo):
+            startup_cls = (info.get_string("StartupWMClass") or "").strip().lower()
+            if startup_cls:
+                keys.append(startup_cls)
+
+        for key in keys:
+            if key and key not in icon_map:
+                icon_map[key] = icon_str
     return icon_map
 
 
@@ -394,12 +469,11 @@ def _probe_sysfs_gpu() -> tuple[Optional[float], Optional[int]]:
     if not drm.is_dir():
         return (None, None)
     try:
-        cards = sorted(
-            p for p in drm.iterdir() if re.fullmatch(r"card\d+", p.name)
-        )
+        cards = sorted(p for p in drm.iterdir() if re.fullmatch(r"card\d+", p.name))
     except OSError:
         return (None, None)
 
+    temp_only: Optional[int] = None
     for card in cards:
         dev = card / "device"
         busy = _read_int_file(dev / "gpu_busy_percent")
@@ -414,10 +488,11 @@ def _probe_sysfs_gpu() -> tuple[Optional[float], Optional[int]]:
                         break
             except OSError:
                 pass
-        if busy is not None or temp_c is not None:
-            pct = float(max(0, min(100, busy))) if busy is not None else None
-            return (pct, temp_c)
-    return (None, None)
+        if busy is not None:
+            return (float(max(0, min(100, busy))), temp_c)
+        if temp_c is not None and temp_only is None:
+            temp_only = temp_c
+    return (None, temp_only)
 
 
 def _probe_sysfs_npu() -> Optional[float]:
@@ -433,6 +508,17 @@ def _probe_sysfs_npu() -> Optional[float]:
         if val is not None:
             return float(max(0, min(100, val)))
     return None
+
+
+def _parse_smi_number(raw: str) -> Optional[float]:
+    text = raw.strip()
+    if not _NUM_RE.fullmatch(text):
+        return None
+    try:
+        val = float(text)
+        return val if math.isfinite(val) else None
+    except ValueError:
+        return None
 
 
 class _GpuProbe:
@@ -469,6 +555,7 @@ class _GpuProbe:
                 capture_output=True,
                 text=True,
                 timeout=1.0,
+                env=_cmd_env(),
                 check=False,
             )
         except (subprocess.SubprocessError, OSError):
@@ -483,10 +570,14 @@ class _GpuProbe:
         parts = [p.strip() for p in first_line.split(",")]
         parsed_gpu: Optional[float] = None
         parsed_temp: Optional[int] = None
-        if len(parts) >= 1 and parts[0].isdigit():
-            parsed_gpu = float(max(0, min(100, int(parts[0]))))
-        if len(parts) >= 2 and parts[1].isdigit():
-            parsed_temp = int(parts[1])
+        if len(parts) >= 1:
+            num = _parse_smi_number(parts[0])
+            if num is not None:
+                parsed_gpu = max(0.0, min(100.0, num))
+        if len(parts) >= 2:
+            num_t = _parse_smi_number(parts[1])
+            if num_t is not None and 0.0 < num_t < 150.0:
+                parsed_temp = int(round(num_t))
 
         if parsed_gpu is None and parsed_temp is None:
             self._smi_failures += 1
@@ -564,9 +655,13 @@ class _MetricTile(Gtk.DrawingArea):
             return False
 
         theme = self._theme
-        # Card background
         self._rounded_rect(cr, 0.0, 0.0, w, h, 10.0)
-        cr.set_source_rgba(theme.text.r / 255.0, theme.text.g / 255.0, theme.text.b / 255.0, 0x12 / 255.0)
+        cr.set_source_rgba(
+            theme.text.r / 255.0,
+            theme.text.g / 255.0,
+            theme.text.b / 255.0,
+            0x12 / 255.0,
+        )
         cr.fill()
 
         # Header row: label left, value right (shrinking value cleanly if tight)
@@ -657,6 +752,8 @@ class _MetricTile(Gtk.DrawingArea):
         h: float,
         radius: float,
     ) -> None:
+        if w <= 0.0 or h <= 0.0:
+            return
         r = max(0.0, min(radius, w / 2.0, h / 2.0))
         cr.new_sub_path()
         cr.arc(x + w - r, y + r, r, -math.pi / 2.0, 0.0)
@@ -695,6 +792,7 @@ class TaskPanel(BasePanel):
         self._end: EndState = EndState()
         self._end_procs: tuple[ProcId, ...] = ()
         self._entry_focused: bool = False
+        self._clearing: bool = False
         self._stopped: bool = False
 
         # Background sampler state (active only while tab is open)
@@ -873,7 +971,7 @@ class TaskPanel(BasePanel):
         except GLib.Error as exc:
             logger.debug("taskmgr CSS update failed: %s", exc)
 
-        if self._widget is not None:
+        if hasattr(self, "_tile_cpu"):
             self._tile_cpu.set_accent(theme.accent)
             for tile in self._all_tiles:
                 tile.set_theme(theme)
@@ -953,7 +1051,9 @@ class TaskPanel(BasePanel):
         self._open_btn.set_focus_on_click(False)
         self._open_btn.get_style_context().add_class("pq-tm-icon-btn")
         self._open_btn.set_tooltip_text("Open System Monitor")
-        open_icon = Gtk.Image.new_from_icon_name("utilities-system-monitor-symbolic", Gtk.IconSize.MENU)
+        open_icon = Gtk.Image.new_from_icon_name(
+            "utilities-system-monitor-symbolic", Gtk.IconSize.MENU
+        )
         open_icon.set_pixel_size(12)
         self._open_btn.set_image(open_icon)
         self._open_btn.connect("clicked", self._on_open_monitor)
@@ -1019,7 +1119,11 @@ class TaskPanel(BasePanel):
         self._stop_sampler()
         self._release_find_focus()
         if self._widget is not None:
-            self._find_entry.set_text("")
+            self._clearing = True
+            try:
+                self._find_entry.set_text("")
+            finally:
+                self._clearing = False
         if self._end.kind is not EndStateKind.CLOSING:
             self._end = EndState()
             self._end_procs = ()
@@ -1040,6 +1144,8 @@ class TaskPanel(BasePanel):
     def shutdown(self) -> None:
         self._stopped = True
         self._stop_sampler()
+        self._row_order.clear()
+        self._row_map.clear()
         if self._css_attached:
             screen = Gdk.Screen.get_default()
             if screen is not None:
@@ -1075,18 +1181,22 @@ class TaskPanel(BasePanel):
         # Settle briefly so flipping quickly past this tab reads nothing.
         if stop_event.wait(SETTLE_DELAY_S):
             return
-        if self._icon_map is None:
-            self._icon_map = _build_desktop_icon_map()
-
         icon_map = self._icon_map
+        if icon_map is None:
+            icon_map = _build_desktop_icon_map()
+            self._icon_map = icon_map
+
         gpu_probe = _GpuProbe()
-        proc_cache: dict[ProcId, Any] = {}
+        proc_cache: dict[int, tuple[float, Any]] = {}
         cpu_count = max(1, psutil.cpu_count(logical=True) or 1)
         my_pid = os.getpid()
         my_uid = os.getuid()
 
         # Prime baseline CPU, disk, network, and per-process counters.
-        psutil.cpu_percent(interval=None)
+        try:
+            psutil.cpu_percent(interval=None)
+        except Exception:  # noqa: BLE001
+            pass
         prev_disk = self._safe_disk_io()
         prev_net = self._safe_net_io()
         prev_time = time.monotonic()
@@ -1096,54 +1206,57 @@ class TaskPanel(BasePanel):
             return
 
         while not stop_event.is_set():
-            now = time.monotonic()
-            dt = max(0.05, now - prev_time)
-            prev_time = now
+            try:
+                now = time.monotonic()
+                dt = max(0.05, now - prev_time)
+                prev_time = now
 
-            cpu_total = max(0.0, min(100.0, float(psutil.cpu_percent(interval=None))))
-            vm = psutil.virtual_memory()
-            mem_used = int(vm.total - vm.available)
-            mem_total = int(vm.total)
+                cpu_total = max(0.0, min(100.0, float(psutil.cpu_percent(interval=None))))
+                vm = psutil.virtual_memory()
+                mem_used = int(vm.total - vm.available)
+                mem_total = int(vm.total)
 
-            cur_disk = self._safe_disk_io()
-            disk_bps = 0
-            if cur_disk is not None and prev_disk is not None:
-                d_bytes = max(
-                    0,
-                    (cur_disk[0] - prev_disk[0]) + (cur_disk[1] - prev_disk[1]),
+                cur_disk = self._safe_disk_io()
+                disk_bps = 0
+                if cur_disk is not None and prev_disk is not None:
+                    d_bytes = max(
+                        0,
+                        (cur_disk[0] - prev_disk[0]) + (cur_disk[1] - prev_disk[1]),
+                    )
+                    disk_bps = int(d_bytes / dt)
+                prev_disk = cur_disk
+
+                cur_net = self._safe_net_io()
+                net_bps = 0
+                if cur_net is not None and prev_net is not None:
+                    n_bytes = max(
+                        0,
+                        (cur_net[0] - prev_net[0]) + (cur_net[1] - prev_net[1]),
+                    )
+                    net_bps = int(n_bytes / dt)
+                prev_net = cur_net
+
+                gpu_pct, gpu_temp = gpu_probe.read()
+                npu_pct = _probe_sysfs_npu()
+                apps = self._collect_apps(proc_cache, icon_map, cpu_count, my_pid, my_uid)
+
+                sample = SystemSample(
+                    cpu=cpu_total,
+                    mem_used=mem_used,
+                    mem_total=mem_total,
+                    gpu=gpu_pct,
+                    gpu_temp_c=gpu_temp,
+                    npu=npu_pct,
+                    disk_bps=disk_bps,
+                    net_bps=net_bps,
+                    apps=apps,
+                    reading=True,
                 )
-                disk_bps = int(d_bytes / dt)
-            prev_disk = cur_disk
-
-            cur_net = self._safe_net_io()
-            net_bps = 0
-            if cur_net is not None and prev_net is not None:
-                n_bytes = max(
-                    0,
-                    (cur_net[0] - prev_net[0]) + (cur_net[1] - prev_net[1]),
-                )
-                net_bps = int(n_bytes / dt)
-            prev_net = cur_net
-
-            gpu_pct, gpu_temp = gpu_probe.read()
-            npu_pct = _probe_sysfs_npu()
-            apps = self._collect_apps(proc_cache, icon_map, cpu_count, my_pid, my_uid)
-
-            sample = SystemSample(
-                cpu=cpu_total,
-                mem_used=mem_used,
-                mem_total=mem_total,
-                gpu=gpu_pct,
-                gpu_temp_c=gpu_temp,
-                npu=npu_pct,
-                disk_bps=disk_bps,
-                net_bps=net_bps,
-                apps=apps,
-                reading=True,
-            )
-            if stop_event.is_set():
-                return
-            GLib.idle_add(self._deliver_sample, gen, sample)
+                if stop_event.is_set():
+                    return
+                GLib.idle_add(self._deliver_sample, gen, sample)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("taskmgr sample tick error: %s", exc)
             if stop_event.wait(SAMPLE_INTERVAL_S):
                 return
 
@@ -1160,32 +1273,77 @@ class TaskPanel(BasePanel):
     @staticmethod
     def _safe_net_io() -> Optional[tuple[int, int]]:
         try:
-            io = psutil.net_io_counters()
-            if io is None:
+            nics = psutil.net_io_counters(pernic=True)
+            if nics:
+                sent = 0
+                recv = 0
+                found_real = False
+                for nic_name, io in nics.items():
+                    if nic_name == "lo" or nic_name.startswith("veth"):
+                        continue
+                    sent += int(io.bytes_sent)
+                    recv += int(io.bytes_recv)
+                    found_real = True
+                if found_real:
+                    return (sent, recv)
+            io_all = psutil.net_io_counters()
+            if io_all is None:
                 return None
-            return (int(io.bytes_sent), int(io.bytes_recv))
+            return (int(io_all.bytes_sent), int(io_all.bytes_recv))
         except Exception:  # noqa: BLE001
             return None
 
     @staticmethod
-    def _prime_processes(cache: dict[ProcId, Any]) -> None:
+    def _prime_processes(cache: dict[int, tuple[float, Any]]) -> None:
         for proc in psutil.process_iter():
             try:
+                pid = proc.pid
+                if pid <= 1:
+                    continue
                 ct = proc.create_time()
                 proc.cpu_percent(interval=None)
-                cache[ProcId(proc.pid, ct)] = proc
+                cache[pid] = (ct, proc)
             except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
                 continue
 
     @staticmethod
+    def _read_proc_fields(
+        target_proc: Any,
+        cpu_count: int,
+        *,
+        is_new: bool,
+    ) -> Optional[tuple[str, str, int, float, int]]:
+        with target_proc.oneshot():
+            if target_proc.status() == psutil.STATUS_ZOMBIE:
+                return None
+            if target_proc.ppid() == 2:
+                return None
+            name = (target_proc.name() or "").strip()
+            if not name:
+                return None
+            try:
+                exe = target_proc.exe() or ""
+            except (psutil.AccessDenied, psutil.NoSuchProcess, OSError):
+                exe = ""
+            mem_rss = int(target_proc.memory_info().rss)
+            if is_new:
+                target_proc.cpu_percent(interval=None)
+                cpu_val = 0.0
+            else:
+                cpu_val = float(target_proc.cpu_percent(interval=None)) / float(cpu_count)
+            uid_real = target_proc.uids().real
+            return (name, exe, mem_rss, cpu_val, uid_real)
+
+    @classmethod
     def _collect_apps(
-        cache: dict[ProcId, Any],
+        cls,
+        cache: dict[int, tuple[float, Any]],
         icon_map: dict[str, str],
         cpu_count: int,
         my_pid: int,
         my_uid: int,
     ) -> list[AppRow]:
-        seen: set[ProcId] = set()
+        seen_pids: set[int] = set()
         groups: dict[str, dict[str, Any]] = {}
 
         for proc in psutil.process_iter():
@@ -1194,46 +1352,39 @@ class TaskPanel(BasePanel):
                 if pid <= 1:
                     continue
                 ct = proc.create_time()
+                cached = cache.get(pid)
+                if cached is not None and abs(cached[0] - ct) <= _PROC_CT_EPSILON:
+                    fields = cls._read_proc_fields(cached[1], cpu_count, is_new=False)
+                else:
+                    fields = cls._read_proc_fields(proc, cpu_count, is_new=True)
+                    if fields is not None:
+                        cache[pid] = (ct, proc)
+                if fields is None:
+                    continue
+                seen_pids.add(pid)
+                name, exe, mem_rss, cpu_val, uid_real = fields
                 proc_id = ProcId(pid, ct)
-                cached_proc = cache.get(proc_id)
-                if cached_proc is None:
-                    cached_proc = proc
-                    cached_proc.cpu_percent(interval=None)
-                    cache[proc_id] = cached_proc
-                seen.add(proc_id)
-
-                with cached_proc.oneshot():
-                    if cached_proc.status() == psutil.STATUS_ZOMBIE:
-                        continue
-                    ppid = cached_proc.ppid()
-                    name = (cached_proc.name() or "").strip()
-                    if not name or ppid == 2:
-                        continue
-                    try:
-                        exe = cached_proc.exe() or ""
-                    except (psutil.AccessDenied, psutil.NoSuchProcess, OSError):
-                        exe = ""
-                    mem_rss = int(cached_proc.memory_info().rss)
-                    cpu_val = float(cached_proc.cpu_percent(interval=None)) / float(cpu_count)
-                    uid_real = cached_proc.uids().real
             except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
                 continue
 
             exe_base = Path(exe).name if exe else name
             key = exe_base.lower()
+            name_low = name.lower()
             is_admin = uid_real != my_uid
-            is_protected = (
-                pid == my_pid
-                or name.lower() in _PROTECTED_NAMES
-                or key in _PROTECTED_NAMES
-            )
+            is_protected = (pid == my_pid) or _is_protected_name(name_low, key)
 
             entry = groups.get(key)
             if entry is None:
+                display = _friendly_app_name(exe_base, exe or name)
+                icon_str = (
+                    icon_map.get(key)
+                    or icon_map.get(name_low)
+                    or icon_map.get(display.lower())
+                )
                 groups[key] = {
-                    "display": _friendly_app_name(exe_base, exe or name),
+                    "display": display,
                     "exe_name": exe_base,
-                    "icon_str": icon_map.get(key) or icon_map.get(name.lower()),
+                    "icon_str": icon_str,
                     "procs": [proc_id],
                     "cpu": cpu_val,
                     "mem": mem_rss,
@@ -1248,7 +1399,7 @@ class TaskPanel(BasePanel):
                 entry["admin"] = entry["admin"] and is_admin
 
         # Prune exited processes from cache so memory never grows.
-        stale = [pid_key for pid_key in cache if pid_key not in seen]
+        stale = [pid_key for pid_key in cache if pid_key not in seen_pids]
         for pid_key in stale:
             cache.pop(pid_key, None)
 
@@ -1292,9 +1443,15 @@ class TaskPanel(BasePanel):
                 gpu_text = f"{sample.gpu:.0f}% {sample.gpu_temp_c}°"
             elif sample.gpu is not None:
                 gpu_text = f"{sample.gpu:.0f}%"
+            elif sample.gpu_temp_c is not None:
+                gpu_text = f"{sample.gpu_temp_c}°"
             else:
                 gpu_text = "—"
-            self._tile_gpu.record(gpu_text, sample.gpu or 0.0, push=True)
+            self._tile_gpu.record(
+                gpu_text,
+                sample.gpu if sample.gpu is not None else 0.0,
+                push=(sample.gpu is not None),
+            )
             if sample.npu is not None:
                 self._tile_npu.show()
                 self._tile_npu.record(f"{sample.npu:.0f}%", sample.npu, push=True)
@@ -1348,8 +1505,7 @@ class TaskPanel(BasePanel):
         if not shown:
             self._row_order.clear()
             self._row_map.clear()
-            for child in self._list_box.get_children():
-                self._list_box.remove(child)
+            _clear_children(self._list_box)
             if query.strip():
                 self._list_scroll.hide()
                 self._find_empty_lbl.show()
@@ -1365,8 +1521,7 @@ class TaskPanel(BasePanel):
         if new_order != self._row_order:
             self._row_order = new_order
             self._row_map.clear()
-            for child in self._list_box.get_children():
-                self._list_box.remove(child)
+            _clear_children(self._list_box)
             for row in shown:
                 refs = self._build_row(row)
                 self._row_map[row.key] = refs
@@ -1453,8 +1608,7 @@ class TaskPanel(BasePanel):
         row: AppRow,
         is_ending: bool,
     ) -> None:
-        for child in refs.action_box.get_children():
-            refs.action_box.remove(child)
+        _clear_children(refs.action_box)
 
         row_ctx = refs.box.get_style_context()
         if is_ending:
@@ -1555,6 +1709,8 @@ class TaskPanel(BasePanel):
             self.app.collapse()
 
     def _on_find_changed(self, _entry: Gtk.Entry) -> None:
+        if self._clearing:
+            return
         adj = self._list_scroll.get_vadjustment()
         if adj is not None:
             adj.set_value(0.0)
@@ -1584,7 +1740,10 @@ class TaskPanel(BasePanel):
         target = next((r for r in self._all_apps if r.key == key), None)
         if target is None or target.protected or target.admin:
             return
-        self._end_procs = target.procs
+        killable = _filter_killable_procs(target.procs)
+        if not killable:
+            return
+        self._end_procs = killable
         self._end = EndState(EndStateKind.CONFIRM, key, _now_ms())
         self._refresh_list()
 
@@ -1595,7 +1754,11 @@ class TaskPanel(BasePanel):
         procs = self._end_procs
         sent = _signal_procs(procs, signal.SIGTERM)
         if sent == 0:
-            self._end = EndState(EndStateKind.OFFER_FORCE, self._end.key, now)
+            if _any_alive(procs):
+                self._end = EndState(EndStateKind.OFFER_FORCE, self._end.key, now)
+            else:
+                self._end = EndState()
+                self._end_procs = ()
         else:
             self._end = EndState(EndStateKind.CLOSING, self._end.key, now)
         self._refresh_list()
@@ -1604,8 +1767,12 @@ class TaskPanel(BasePanel):
         if self._end.kind is not EndStateKind.OFFER_FORCE:
             return
         procs = self._end_procs
-        _signal_procs(procs, signal.SIGKILL)
-        self._end = EndState(EndStateKind.CLOSING, self._end.key, _now_ms())
+        sent = _signal_procs(procs, signal.SIGKILL)
+        if sent == 0 and not _any_alive(procs):
+            self._end = EndState()
+            self._end_procs = ()
+        else:
+            self._end = EndState(EndStateKind.CLOSING, self._end.key, _now_ms())
         self._refresh_list()
 
     def _on_cancel_end(self, _button: Gtk.Button) -> None:
