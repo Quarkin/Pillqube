@@ -6,7 +6,6 @@ from dataclasses import dataclass
 import json
 import logging
 import math
-from pathlib import Path
 import re
 import time
 from typing import Any, Optional
@@ -173,22 +172,34 @@ class _Drag:
 
 
 def is_site(target: str) -> bool:
-    """Allow only clean ``https://`` URLs with a non-empty host."""
+    """Allow only clean ``https://`` URLs with a non-empty hostname."""
     cleaned = target.strip()
-    if not cleaned or any(ch.isspace() for ch in cleaned):
+    if (
+        not cleaned
+        or any(ch.isspace() for ch in cleaned)
+        or "\x00" in cleaned
+        or "\r" in cleaned
+        or "\n" in cleaned
+    ):
         return False
     parsed = urllib.parse.urlparse(cleaned)
-    return parsed.scheme == "https" and bool(parsed.netloc)
+    return parsed.scheme == "https" and bool(parsed.hostname)
 
 
 def _safe_app_target(target: str) -> bool:
     cleaned = target.strip()
-    return (
-        bool(cleaned)
-        and "\x00" not in cleaned
-        and not cleaned.startswith("-")
-        and not cleaned.lower().startswith(("javascript:", "file:", "http:"))
-    )
+    low = cleaned.lower()
+    if (
+        not cleaned
+        or "\x00" in cleaned
+        or "\r" in cleaned
+        or "\n" in cleaned
+        or cleaned.startswith("-")
+    ):
+        return False
+    if "://" in low:
+        return False
+    return not low.startswith(("javascript:", "data:", "vbscript:", "file:", "http:"))
 
 
 def build_tiles(ai_cfg: AiCfg) -> list[Tile]:
@@ -248,15 +259,16 @@ def reordered(existing: list[str], shown: list[str]) -> list[str]:
     dedup_existing: list[str] = []
     seen_ex: set[str] = set()
     for key in existing:
-        if key not in seen_ex:
-            seen_ex.add(key)
+        low = key.lower()
+        if low not in seen_ex:
+            seen_ex.add(low)
             dedup_existing.append(key)
 
-    shown_set = set(shown)
+    shown_low = {key.lower() for key in shown}
     it = iter(shown)
     result: list[str] = []
     for key in dedup_existing:
-        if key in shown_set:
+        if key.lower() in shown_low:
             nxt = next(it, None)
             if nxt is not None:
                 result.append(nxt)
@@ -407,7 +419,96 @@ def _load_app_icon(target: str, size_px: int) -> Optional[GdkPixbuf.Pixbuf]:
         return None
 
 
-# --- Comment-preserving TOML saver for [ai] order ---
+# --- Quote-aware comment-preserving TOML saver for [ai] order ---
+
+
+def _scan_multiline_state(line: str, current: Optional[str]) -> Optional[str]:
+    i = 0
+    n = len(line)
+    quote: Optional[str] = None
+    while i < n:
+        if current is not None:
+            if current == '"""' and line[i] == "\\":
+                i += 2
+                continue
+            if line.startswith(current, i):
+                current = None
+                i += 3
+                continue
+            i += 1
+            continue
+        ch = line[i]
+        if quote is not None:
+            if quote == '"' and ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch == "#":
+            break
+        if line.startswith('"""', i):
+            current = '"""'
+            i += 3
+            continue
+        if line.startswith("'''", i):
+            current = "'''"
+            i += 3
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+        i += 1
+    return current
+
+
+def _bracket_delta(raw_line: str) -> int:
+    quote: Optional[str] = None
+    delta = 0
+    i = 0
+    n = len(raw_line)
+    while i < n:
+        ch = raw_line[i]
+        if quote is not None:
+            if quote == '"' and ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch == "#":
+            break
+        if ch in ('"', "'"):
+            quote = ch
+        elif ch == "[":
+            delta += 1
+        elif ch == "]":
+            delta -= 1
+        i += 1
+    return delta
+
+
+def _split_comment(text: str) -> tuple[str, str]:
+    quote: Optional[str] = None
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote is not None:
+            if quote == '"' and ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+        elif ch == "#":
+            return (text[:i], text[i:])
+        i += 1
+    return (text, "")
 
 
 def _format_toml_key(key: str) -> str:
@@ -420,6 +521,8 @@ def _format_toml_scalar(value: Any) -> str:
     if isinstance(value, int):
         return str(value)
     if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"cannot serialize non-finite float: {value!r}")
         return repr(value)
     if isinstance(value, str):
         return json.dumps(value, ensure_ascii=False)
@@ -483,6 +586,7 @@ def _save_ai_order(order: list[str]) -> bool:
     key_re = re.compile(r"^\s*order\s*=")
 
     out: list[str] = []
+    in_multiline: Optional[str] = None
     current_section = ""
     found_section = False
     replaced = False
@@ -490,8 +594,7 @@ def _save_ai_order(order: list[str]) -> bool:
 
     for raw_line in lines:
         if skip_brackets > 0:
-            code = raw_line.split("#", 1)[0]
-            skip_brackets += code.count("[") - code.count("]")
+            skip_brackets += _bracket_delta(raw_line)
             if skip_brackets < 0:
                 skip_brackets = 0
             continue
@@ -502,6 +605,11 @@ def _save_ai_order(order: list[str]) -> bool:
             else ("\n" if raw_line.endswith("\n") else "")
         )
         line = raw_line[: len(raw_line) - len(ending)]
+
+        if in_multiline is not None:
+            in_multiline = _scan_multiline_state(line, in_multiline)
+            out.append(raw_line)
+            continue
 
         hdr = header_re.match(line)
         arr_hdr = array_header_re.match(line)
@@ -517,14 +625,18 @@ def _save_ai_order(order: list[str]) -> bool:
 
         if current_section == "ai" and not replaced and key_re.match(line):
             _, rhs = line.split("=", 1)
-            code = rhs.split("#", 1)[0]
-            depth = code.count("[") - code.count("]")
+            code, comment = _split_comment(rhs)
+            depth = _bracket_delta(code)
             if depth > 0:
                 skip_brackets = depth
-            out.append(f"order = {array_toml}{ending}")
+                out.append(f"order = {array_toml}{ending}")
+            else:
+                suffix = f" {comment}" if comment else ""
+                out.append(f"order = {array_toml}{suffix}{ending}")
             replaced = True
             continue
 
+        in_multiline = _scan_multiline_state(line, in_multiline)
         out.append(raw_line)
 
     if current_section == "ai" and not replaced:
@@ -557,10 +669,10 @@ def _save_ai_order(order: list[str]) -> bool:
             raw_tbl["ai"] = {}
             ai_tbl = raw_tbl["ai"]
         ai_tbl["order"] = list(order)
-        final_text = _dump_toml(raw_tbl)
         try:
+            final_text = _dump_toml(raw_tbl)
             config_mod.parse(final_text)
-        except config_mod.ConfigError:
+        except (ValueError, config_mod.ConfigError):
             return False
 
     try:
@@ -631,6 +743,7 @@ class AiPanel(BasePanel):
         self._floating: Optional[str] = None
         self._hover_idx: Optional[int] = None
         self._touch_idx: Optional[int] = None
+        self._cursor_mode: str = "default"
 
         self._motion: dict[str, _Motion] = {}
         self._last_step: Optional[float] = None
@@ -646,6 +759,22 @@ class AiPanel(BasePanel):
         cfg = getattr(self.app, "config", None)
         ai_cfg = cfg.ai if cfg is not None else config_mod.AiCfg()
         return build_tiles(ai_cfg)
+
+    def _set_cursor(self, mode: str) -> None:
+        if mode == self._cursor_mode or self._widget is None:
+            return
+        self._cursor_mode = mode
+        gdk_win = self._canvas.get_window()
+        if gdk_win is None:
+            return
+        if mode == "default":
+            gdk_win.set_cursor(None)
+            return
+        display = gdk_win.get_display()
+        if display is None:
+            return
+        cursor = Gdk.Cursor.new_from_name(display, mode)
+        gdk_win.set_cursor(cursor)
 
     # --- UI construction ---
 
@@ -675,6 +804,7 @@ class AiPanel(BasePanel):
         self._drag = None
         self._touch_idx = None
         self._hover_idx = None
+        self._set_cursor("default")
         self._reset_motion()
         if self._widget is not None:
             self._canvas.queue_draw()
@@ -684,6 +814,7 @@ class AiPanel(BasePanel):
         self._cancel_drag()
         self._touch_idx = None
         self._hover_idx = None
+        self._set_cursor("default")
         self._reset_motion()
         self._app_icons.clear()
 
@@ -694,8 +825,12 @@ class AiPanel(BasePanel):
     def on_event(self, event_name: str, payload: Any = None) -> None:
         if event_name == "config_changed":
             if self._drag is None or not self._drag.active:
-                self._tiles = self._load_tiles()
-                self._reset_motion()
+                new_tiles = self._load_tiles()
+                same_keys = [t.key for t in new_tiles] == [t.key for t in self._tiles]
+                self._tiles = new_tiles
+                # Preserve in-flight drop animation when reload reflects our own reorder.
+                if not same_keys:
+                    self._reset_motion()
             if self._is_open and self._widget is not None:
                 self._canvas.queue_draw()
 
@@ -705,6 +840,7 @@ class AiPanel(BasePanel):
     def shutdown(self) -> None:
         self._stopped = True
         self._cancel_drag()
+        self._set_cursor("default")
         self._reset_motion()
         self._app_icons.clear()
         super().shutdown()
@@ -732,7 +868,6 @@ class AiPanel(BasePanel):
             self._anim_timer = None
             return False
         self._canvas.queue_draw()
-        # Draw handler clears _floating/_motion and stops ticking once settled.
         if not self._motion and not (self._drag is not None and self._drag.active):
             self._anim_timer = None
             return False
@@ -941,6 +1076,7 @@ class AiPanel(BasePanel):
         hovered: bool,
     ) -> None:
         clamped_lift = max(0.0, min(1.0, lift))
+        cr.save()
         if clamped_lift > 0.01:
             grow = LIFT_GROW * clamped_lift
             rect = _RectF(
@@ -984,7 +1120,13 @@ class AiPanel(BasePanel):
                 theme.text.b / 255.0,
                 (24.0 * clamped_lift) / 255.0,
             )
-            sheen.add_color_stop_rgba(0.0, theme.text.r / 255.0, theme.text.g / 255.0, theme.text.b / 255.0, 0.0)
+            sheen.add_color_stop_rgba(
+                1.0,
+                theme.text.r / 255.0,
+                theme.text.g / 255.0,
+                theme.text.b / 255.0,
+                0.0,
+            )
             cr.set_source(sheen)
             cr.fill_preserve()
 
@@ -999,9 +1141,11 @@ class AiPanel(BasePanel):
             _set_rgba(cr, theme.text, fill_alpha)
             cr.fill()
 
-        # Centered emblem + label
-        logo_size = LOGO_PX + 2.0 * clamped_lift
-        top_y = rect.y + (rect.h - logo_size - SPACE - LABEL_H) / 2.0
+        # Centered emblem + label (scales down gracefully if panel height is compact)
+        max_logo = max(16.0, rect.h - LABEL_H - 12.0)
+        logo_size = min(LOGO_PX + 2.0 * clamped_lift, max_logo)
+        gap = min(SPACE, max(4.0, (rect.h - logo_size - LABEL_H) * 0.35))
+        top_y = rect.y + max(2.0, (rect.h - logo_size - gap - LABEL_H) / 2.0)
         lx = rect.x + (rect.w - logo_size) / 2.0
         ly = top_y
 
@@ -1032,9 +1176,10 @@ class AiPanel(BasePanel):
         ext = cr.text_extents(label)
         _set_rgba(cr, theme.text)
         tx = rect.x + (rect.w - ext.x_advance) / 2.0 - ext.x_bearing
-        ty = top_y + logo_size + SPACE + 11.5
+        ty = top_y + logo_size + gap + 11.5
         cr.move_to(tx, ty)
         cr.show_text(label)
+        cr.restore()
 
     @staticmethod
     def _draw_brand_badge(
@@ -1131,9 +1276,17 @@ class AiPanel(BasePanel):
     def _on_motion(self, widget: Gtk.DrawingArea, event: Gdk.EventMotion) -> bool:
         if self._drag is None:
             hit = self._hit_index(event.x, event.y)
+            self._set_cursor("pointer" if hit is not None else "default")
             if hit != self._hover_idx:
                 self._hover_idx = hit
                 widget.queue_draw()
+            return False
+
+        if not (event.state & Gdk.ModifierType.BUTTON1_MASK):
+            self._cancel_drag()
+            self._set_cursor("default")
+            self._reset_motion()
+            widget.queue_draw()
             return False
 
         if self._area is None:
@@ -1145,6 +1298,7 @@ class AiPanel(BasePanel):
         ) >= DRAG_START_PX:
             drag.active = True
             self._hover_idx = None
+            self._set_cursor("grabbing")
             count = len(self._tiles)
             for idx, item in enumerate(self._tiles):
                 slot = tile_rect(idx, count, self._area)
@@ -1172,9 +1326,16 @@ class AiPanel(BasePanel):
             return True
 
         drag = self._drag
-        self._drag = None
         if drag is None:
             return False
+
+        if drag.active and self._area is not None:
+            drag.pointer = (event.x, event.y)
+            self._update_drag_order(self._area)
+
+        self._drag = None
+        hit = self._hit_index(event.x, event.y)
+        self._set_cursor("pointer" if hit is not None else "default")
 
         if not drag.active:
             if (
@@ -1208,9 +1369,11 @@ class AiPanel(BasePanel):
         return True
 
     def _on_leave(self, widget: Gtk.DrawingArea, _event: Any) -> bool:
-        if self._hover_idx is not None and self._drag is None:
-            self._hover_idx = None
-            widget.queue_draw()
+        if self._drag is None:
+            self._set_cursor("default")
+            if self._hover_idx is not None:
+                self._hover_idx = None
+                widget.queue_draw()
         return False
 
     def _on_grab_broken(self, widget: Gtk.DrawingArea, _event: Any) -> bool:
@@ -1218,5 +1381,6 @@ class AiPanel(BasePanel):
             self._cancel_drag()
             self._reset_motion()
             widget.queue_draw()
+        self._set_cursor("default")
         self._touch_idx = None
         return False
